@@ -1,0 +1,9 @@
+node_modules/
+server/dist/
+client/dist/
+data/joylink.sqlite
+.env
+.DS_Store
+*.log
+coverage/
+tmp/
