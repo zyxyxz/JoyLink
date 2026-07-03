@@ -1,12 +1,39 @@
 .screen-root {
   position: relative;
   min-height: 100vh;
-  padding: 3rem clamp(2rem, 4vw, 4rem);
+  padding: clamp(1.5rem, 3vw, 3rem);
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: center;
   color: white;
   overflow: hidden;
   background: radial-gradient(circle at top, rgba(201, 93, 157, 0.75), rgba(37, 16, 58, 0.95));
+}
+
+/* 平铺全屏布局模式 */
+.screen-root.fullscreen-tiling {
+  padding: 0;
+  min-height: 100vh;
+  height: 100vh;
+}
+
+.screen-root.fullscreen-tiling .screen-stage-wrapper {
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  margin: 0;
+  aspect-ratio: auto;
+}
+
+.screen-root.fullscreen-tiling .screen-stage-sizer {
+  width: 100%;
+  height: 100%;
+}
+
+.screen-root.fullscreen-tiling .screen-stage {
+  width: 100%;
+  height: 100%;
 }
 
 .screen-overlay {
@@ -25,6 +52,50 @@
 .screen-footer {
   position: relative;
   z-index: 1;
+}
+
+.screen-stage-wrapper {
+  position: relative;
+  width: min(98vw, calc(94vh * var(--stage-ratio, 1.7778)));
+  aspect-ratio: var(--stage-aspect, 16 / 9);
+  max-height: 94vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: clamp(1rem, 2vw, 2rem) auto;
+}
+
+.screen-stage-sizer {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.screen-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: clamp(1.8rem, 3vw, 3rem);
+  display: flex;
+  flex-direction: column;
+  gap: clamp(1rem, 2vw, 2rem);
+  transform: scale(var(--stage-scale, 1));
+  transform-origin: center;
+}
+
+.screen-stage.scale-compact {
+  --stage-scale: 0.92;
+}
+
+.screen-stage.scale-standard {
+  --stage-scale: 1;
+}
+
+.screen-stage.scale-roomy {
+  --stage-scale: 1.08;
 }
 
 .screen-header h1 {
@@ -53,6 +124,7 @@
   gap: 2rem;
   align-items: center;
   justify-content: center;
+  width: 100%;
 }
 
 .screen-grid {
@@ -100,6 +172,23 @@
   color: #ffe3b5;
 }
 
+.screen-participant .participant-avatar-wrapper {
+  width: 60px;
+  height: 60px;
+  margin: 0 auto 0.8rem;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, 0.5);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.screen-participant .participant-avatar {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.lightboard-joining,
 .lightboard-stage,
 .lightboard-winner,
 .race-stage,
@@ -114,6 +203,14 @@
   box-shadow: 0 35px 80px rgba(15, 3, 26, 0.35);
   text-align: center;
   backdrop-filter: blur(12px);
+}
+
+.lightboard-joining {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5rem;
 }
 
 .music-stage {
@@ -173,6 +270,28 @@
   background: rgba(255, 255, 255, 0.12);
 }
 
+.media-stage-fullscreen {
+  width: 100%;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+  gap: 1.2rem;
+  align-items: stretch;
+}
+
+.media-stage-fullscreen h2 {
+  margin: 0.5rem 0 0;
+}
+
+.media-viewer-fullscreen {
+  width: 100%;
+  max-width: none;
+  border-radius: 0;
+  box-shadow: none;
+  height: min(78vh, 56vw);
+  background: rgba(0, 0, 0, 0.3);
+}
+
 .media-viewer img,
 .media-viewer video {
   display: block;
@@ -181,11 +300,25 @@
   object-fit: cover;
 }
 
+.media-viewer-fullscreen img,
+.media-viewer-fullscreen video {
+  height: 100%;
+  max-height: none;
+  object-fit: cover;
+}
+
 .media-description {
   max-width: 680px;
   font-size: 1.1rem;
   color: rgba(255, 255, 255, 0.78);
   margin: 0;
+}
+
+.media-stage-fullscreen .media-description {
+  align-self: center;
+  background: rgba(0, 0, 0, 0.35);
+  padding: 0.9rem 1.4rem;
+  border-radius: 18px;
 }
 
 .media-placeholder {
@@ -207,6 +340,54 @@
   font-size: 1.4rem;
   letter-spacing: 0.2em;
   opacity: 0.85;
+}
+
+/* 参与者头像墙 */
+.participant-avatar-wall {
+  display: flex;
+  flex-wrap: wrap;
+  gap: clamp(0.5rem, 1vw, 1rem);
+  justify-content: center;
+  align-items: center;
+  margin-top: 2rem;
+  padding: 1.5rem;
+  max-width: 900px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.avatar-wall-item {
+  position: relative;
+  width: clamp(50px, 5vw, 70px);
+  height: clamp(50px, 5vw, 70px);
+  border-radius: 50%;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25), 0 0 0 3px rgba(255, 255, 255, 0.3);
+  transition: transform 0.3s ease;
+}
+
+.avatar-wall-item:hover {
+  transform: scale(1.1);
+  z-index: 10;
+}
+
+.avatar-wall-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.avatar-wall-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, rgba(249, 215, 118, 0.4), rgba(242, 143, 185, 0.4));
+  color: white;
+  font-size: clamp(1rem, 2vw, 1.4rem);
+  font-weight: 600;
+  text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
 }
 
 .lightboard-winner h2 {
@@ -275,12 +456,12 @@
 
 .screen-qr {
   position: absolute;
-  right: clamp(1.5rem, 4vw, 3rem);
-  bottom: clamp(1.5rem, 4vw, 3rem);
+  top: clamp(1rem, 3vw, 2.2rem);
+  right: clamp(1rem, 3vw, 2.4rem);
   z-index: 3;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.9);
   color: #2f1741;
-  padding: 1.4rem 1.6rem;
+  padding: 1.2rem 1.4rem;
   border-radius: 24px;
   box-shadow: 0 25px 60px rgba(15, 3, 26, 0.25);
   display: flex;
@@ -321,44 +502,191 @@
 
 .screen-grid-9 {
   display: grid;
-  grid-template-columns: repeat(3, minmax(120px, 1fr));
-  gap: 1rem;
+  grid-template-columns: repeat(3, minmax(140px, 1fr));
+  gap: 1.2rem;
   margin: 0 auto;
+  width: min(640px, 100%);
+}
+
+/* 平铺模式下的 prize-stage：移除限制 */
+.screen-root.fullscreen-tiling .prize-stage {
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  padding: clamp(1rem, 2vh, 2rem) clamp(1rem, 2vw, 2rem);
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  border-radius: 0;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+/* 平铺模式下压缩 prize-header */
+.screen-root.fullscreen-tiling .prize-header {
+  flex-shrink: 0;
+  margin-bottom: clamp(0.5rem, 1vh, 1rem);
+}
+
+.screen-root.fullscreen-tiling .prize-header h2 {
+  font-size: clamp(1.5rem, 3vh, 2.5rem);
+  margin: 0;
+}
+
+.screen-root.fullscreen-tiling .prize-header p {
+  font-size: clamp(0.875rem, 1.5vh, 1.125rem);
+  margin: 0.25rem 0 0 0;
+}
+
+/* 平铺模式下的九宫格：完全拉伸填充剩余空间 */
+.screen-root.fullscreen-tiling .screen-grid-9 {
+  flex: 1;
+  width: 100%;
+  max-width: none;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  gap: clamp(0.5rem, 1vmin, 1.5rem);
+  margin: 0;
+  padding: 0;
 }
 
 .grid-cell {
-  background: rgba(255, 255, 255, 0.18);
-  border-radius: 18px;
-  padding: 1.2rem 1rem;
-  color: white;
-  min-height: 110px;
+  position: relative;
+  border-radius: 24px;
+  perspective: 1600px;
+  aspect-ratio: 1 / 1;
+}
+
+/* 平铺模式下的格子：不保持正方形，完全填充 */
+.screen-root.fullscreen-tiling .grid-cell {
+  aspect-ratio: auto;
+  width: 100%;
+  height: 100%;
+}
+
+.grid-cell-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 24px;
+  transform-style: preserve-3d;
+  transition: transform 0.7s cubic-bezier(0.19, 1, 0.22, 1),
+    box-shadow 0.35s ease;
+  box-shadow: 0 20px 45px rgba(18, 8, 38, 0.25);
+}
+
+.grid-face {
+  position: absolute;
+  inset: 0;
+  border-radius: 24px;
   display: flex;
   flex-direction: column;
-  justify-content: center;
   align-items: center;
+  justify-content: center;
+  backface-visibility: hidden;
+  padding: 1.2rem;
   text-align: center;
-  font-size: 1.1rem;
-  transition: transform 0.25s ease, box-shadow 0.25s ease;
 }
 
-.grid-cell.selected {
-  transform: scale(1.08);
-  box-shadow: 0 25px 60px rgba(249, 215, 118, 0.4);
-  background: rgba(249, 215, 118, 0.35);
-  color: #452a08;
+.grid-cover {
+  background: radial-gradient(circle at 45% 30%, rgba(255, 255, 255, 0.92), rgba(255, 211, 248, 0.92));
+  border: 3px solid rgba(255, 255, 255, 0.65);
+  color: #221334;
+  font-weight: 700;
+  letter-spacing: 0.1em;
 }
 
-.grid-cell p {
-  margin: 0.4rem 0 0;
-  font-size: 0.9rem;
-  opacity: 0.8;
+.grid-number {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 4.6rem;
+  height: 4.6rem;
+  border-radius: 50%;
+  background: linear-gradient(135deg, rgba(255, 178, 220, 0.95), rgba(255, 228, 138, 0.95));
+  color: #351327;
+  font-size: 2.4rem;
+  box-shadow: inset 0 0 18px rgba(255, 255, 255, 0.65);
+}
+
+.grid-prize {
+  background: radial-gradient(circle at 20% 25%, rgba(255, 255, 255, 0.92), rgba(255, 229, 188, 0.92));
+  border: 3px solid rgba(255, 255, 255, 0.5);
+  transform: rotateY(180deg);
+  color: #2e1608;
+  box-shadow: inset 0 0 22px rgba(255, 255, 255, 0.45);
+}
+
+.grid-prize-title {
+  font-size: 1.35rem;
+  font-weight: 700;
+}
+
+.grid-prize-subtitle {
+  margin: 0.35rem 0 0;
+  font-size: 1rem;
+  opacity: 0.85;
+}
+
+.grid-cell[data-revealed='true'] .grid-cell-inner {
+  transform: rotateY(180deg);
+  box-shadow: 0 28px 65px rgba(255, 199, 129, 0.35);
+}
+
+.grid-cell[data-selected='true'] .grid-cell-inner {
+  animation: gridOpen 0.7s cubic-bezier(0.19, 1, 0.22, 1) forwards;
+}
+
+.grid-cell[data-selectable='true'] .grid-cell-inner {
+  box-shadow: 0 20px 45px rgba(255, 255, 255, 0.2);
+}
+
+@keyframes gridOpen {
+  0% {
+    transform: rotateY(0deg) scale(0.92);
+    box-shadow: 0 12px 30px rgba(18, 8, 38, 0.25);
+  }
+  55% {
+    transform: rotateY(90deg) scale(1.06);
+    box-shadow: 0 38px 85px rgba(255, 204, 134, 0.45);
+  }
+  100% {
+    transform: rotateY(180deg) scale(1);
+    box-shadow: 0 28px 65px rgba(255, 199, 129, 0.35);
+  }
 }
 
 .prize-reveal-card {
   margin-top: 1.6rem;
   background: rgba(255, 255, 255, 0.18);
-  padding: 1.8rem;
-  border-radius: 22px;
+  padding: 2rem;
+  border-radius: 26px;
+  border: 1px solid rgba(255, 221, 170, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  text-align: center;
+  box-shadow: 0 24px 60px rgba(18, 8, 38, 0.25);
+}
+
+.prize-reveal-number {
+  font-size: 1rem;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  opacity: 0.8;
+}
+
+.prize-reveal-card h3 {
+  font-size: 2rem;
+  margin: 0;
+}
+
+.prize-reveal-card p {
+  margin: 0;
+  font-size: 1.1rem;
+  opacity: 0.85;
 }
 
 .idle-stage p {

@@ -5,10 +5,14 @@ import type {
   FlowRuntime,
   FlowStep,
   MediaStepConfig,
+  ModuleType,
   MusicStepConfig,
   ParticipantState,
   PrizeGridSlot,
-  PrizeModuleType
+  PrizeGridSlotState,
+  PrizeModuleType,
+  SessionData,
+  SessionRuntime
 } from '../types.js'
 
 type ModuleData = Record<string, unknown>
@@ -21,6 +25,7 @@ interface RaceRuntimeState {
   countdownEndsAt?: number
   winners?: string[]
   flowId?: string
+  sessionId?: string
 }
 
 type FlowRuntimeState = FlowRuntime
@@ -29,6 +34,10 @@ interface CurrentStepState {
   id: string
   type: FlowStep['type']
   name: string
+}
+
+interface PrizeBoardRuntimeState {
+  slots: PrizeGridSlotState[]
 }
 
 interface RuntimeState {
@@ -41,8 +50,10 @@ interface RuntimeState {
     source: 'lightboard' | 'race' | 'manual'
   }
   race?: RaceRuntimeState
-  flow?: FlowRuntimeState
+  flow?: FlowRuntimeState  // 保留用于向后兼容
+  session?: SessionRuntime  // 新的 session 状态
   currentStep?: CurrentStepState
+  prizeBoard?: PrizeBoardRuntimeState
 }
 
 const runtimeState = new Map<string, RuntimeState>()
@@ -117,6 +128,16 @@ export function updateFlowState(
   }))
 }
 
+export function updateSessionState(
+  eventId: string,
+  updater: (session: SessionRuntime | undefined) => SessionRuntime | undefined
+): RuntimeState {
+  return patchRuntime(eventId, (state) => ({
+    ...state,
+    session: updater(state.session)
+  }))
+}
+
 export function setCurrentStep(
   eventId: string,
   step: CurrentStepState | undefined
@@ -137,6 +158,176 @@ export function setShowQr(eventId: string, show: boolean): RuntimeState {
   }))
 }
 
+function clonePrizeBoard(board?: PrizeBoardRuntimeState): PrizeBoardRuntimeState | undefined {
+  if (!board) {
+    return undefined
+  }
+  return {
+    slots: board.slots.map((slot) => ({ ...slot }))
+  }
+}
+
+function normalizeBoardSlots(slots: PrizeGridSlotState[]): PrizeGridSlotState[] {
+  return slots
+    .map((slot) => ({ ...slot }))
+    .sort((a, b) => {
+      if (a.position !== b.position) {
+        return a.position - b.position
+      }
+      return a.id.localeCompare(b.id)
+    })
+    .map((slot, index) => ({ ...slot, position: index + 1 }))
+}
+
+export function getTopPrizeBoardSlots(
+  slots: PrizeGridSlotState[],
+  highlightId?: string,
+  limit = 9
+): PrizeGridSlotState[] {
+  const sorted = normalizeBoardSlots(slots)
+  if (!sorted.length) {
+    return []
+  }
+  const result: PrizeGridSlotState[] = []
+  for (const slot of sorted) {
+    result.push({ ...slot })
+    if (result.length === limit) {
+      break
+    }
+  }
+  if (highlightId && !result.some((slot) => slot.id === highlightId)) {
+    const highlight = sorted.find((slot) => slot.id === highlightId)
+    if (highlight) {
+      if (result.length >= limit) {
+        result[result.length - 1] = { ...highlight }
+      } else {
+        result.push({ ...highlight })
+      }
+      result.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+    }
+  }
+  return result.slice(0, limit)
+}
+
+function mergeBoardSlots(
+  currentSlots: PrizeGridSlotState[],
+  nextSlots: PrizeGridSlot[]
+): PrizeGridSlotState[] {
+  const map = new Map<string, PrizeGridSlotState>()
+  currentSlots.forEach((slot) => {
+    map.set(slot.id, { ...slot })
+  })
+  nextSlots.forEach((slot, index) => {
+    const existing = map.get(slot.id)
+    const position = existing?.position ?? index + 1
+    map.set(slot.id, {
+      id: slot.id,
+      title: slot.title,
+      subtitle: slot.subtitle,
+      imageUri: slot.imageUri,
+      weight: slot.weight,
+      prizeId: slot.prizeId,
+      position,
+      revealed: existing?.revealed ?? false
+    })
+  })
+  return normalizeBoardSlots(Array.from(map.values()))
+}
+
+function withPrizeBoard(
+  eventId: string,
+  mutator: (board: PrizeBoardRuntimeState) => PrizeBoardRuntimeState
+): PrizeBoardRuntimeState {
+  const updated = patchRuntime(eventId, (state) => {
+    const current: PrizeBoardRuntimeState = state.prizeBoard
+      ? { slots: state.prizeBoard.slots.map((slot) => ({ ...slot })) }
+      : { slots: [] }
+    const next = mutator(current)
+    return {
+      ...state,
+      prizeBoard: {
+        slots: normalizeBoardSlots(next.slots)
+      }
+    }
+  })
+  return clonePrizeBoard(updated.prizeBoard) ?? { slots: [] }
+}
+
+export function getPrizeBoard(eventId: string): PrizeBoardRuntimeState | undefined {
+  const runtime = getRuntime(eventId)
+  return clonePrizeBoard(runtime.prizeBoard)
+}
+
+export function syncPrizeBoardSlots(
+  eventId: string,
+  slots: PrizeGridSlot[]
+): PrizeBoardRuntimeState {
+  return withPrizeBoard(eventId, (current) => ({
+    slots: mergeBoardSlots(current.slots, slots)
+  }))
+}
+
+export function resetPrizeBoard(
+  eventId: string,
+  slots: PrizeGridSlot[]
+): PrizeBoardRuntimeState {
+  const normalized = slots.map((slot, index) => ({
+    id: slot.id,
+    title: slot.title,
+    subtitle: slot.subtitle,
+    imageUri: slot.imageUri,
+    weight: slot.weight,
+    prizeId: slot.prizeId,
+    position: index + 1,
+    revealed: false
+  }))
+  return withPrizeBoard(eventId, () => ({ slots: normalized }))
+}
+
+export function setPrizeSlotRevealState(
+  eventId: string,
+  slotId: string,
+  revealed: boolean,
+  slotDetails?: PrizeGridSlot
+): PrizeBoardRuntimeState {
+  return withPrizeBoard(eventId, (current) => {
+    const slotsMap = new Map<string, PrizeGridSlotState>()
+    current.slots.forEach((slot) => {
+      slotsMap.set(slot.id, { ...slot })
+    })
+    if (!slotsMap.has(slotId) && slotDetails) {
+      slotsMap.set(slotId, {
+        id: slotDetails.id,
+        title: slotDetails.title,
+        subtitle: slotDetails.subtitle,
+        imageUri: slotDetails.imageUri,
+        weight: slotDetails.weight,
+        prizeId: slotDetails.prizeId,
+        position: slotsMap.size + 1,
+        revealed: false
+      })
+    }
+    const target = slotsMap.get(slotId)
+    if (!target) {
+      return current
+    }
+    slotsMap.set(slotId, {
+      ...target,
+      ...(slotDetails
+        ? {
+            title: slotDetails.title,
+            subtitle: slotDetails.subtitle,
+            imageUri: slotDetails.imageUri,
+            weight: slotDetails.weight,
+            prizeId: slotDetails.prizeId
+          }
+        : {}),
+      revealed
+    })
+    return { slots: Array.from(slotsMap.values()) }
+  })
+}
+
 export function resetRuntime(eventId: string): void {
   runtimeState.delete(eventId)
 }
@@ -149,6 +340,7 @@ export function composeBroadcastState(eventId: string): EventState {
     ...(runtime.lastWinner ? { lastWinner: runtime.lastWinner } : {}),
     ...(runtime.race ? { race: runtime.race } : {}),
     ...(runtime.flow ? { flow: runtime.flow } : {}),
+    ...(runtime.session ? { session: runtime.session } : {}),
     ...(runtime.currentStep ? { currentStep: runtime.currentStep } : {})
   }
   const enrichedParticipants: ParticipantState[] = base.participants.map((participant) => {
@@ -164,8 +356,14 @@ export function composeBroadcastState(eventId: string): EventState {
     }
   })
 
-  const moduleData = {
+  const moduleData: ModuleData = {
     ...baseModuleData
+  }
+
+  if (runtime.prizeBoard) {
+    moduleData.prizeBoard = {
+      slots: runtime.prizeBoard.slots.map((slot) => ({ ...slot }))
+    }
   }
 
   return {

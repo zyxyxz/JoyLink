@@ -1,6 +1,7 @@
 import { nanoid } from 'nanoid'
 import { db } from '../db.js'
 import { defaultEventConfig } from '../defaults.js'
+import { migrateEventConfig, needsMigration } from '../utils/migration.js'
 import type {
   EventConfig,
   EventRecord,
@@ -50,7 +51,22 @@ export function selectEvent(id: string): EventRecord {
   if (!row) {
     throw new Error('Event not found')
   }
-  return normalizeEventRecord(mapRow(row))
+  const event = normalizeEventRecord(mapRow(row))
+
+  // 自动迁移旧数据
+  const config = JSON.parse(event.configJson) as EventConfig
+  if (needsMigration(config)) {
+    console.log(`[Migration] Migrating event ${id} from flows to sessions`)
+    const migratedConfig = migrateEventConfig(config)
+    const updated: EventRecord = {
+      ...event,
+      configJson: JSON.stringify(migratedConfig)
+    }
+    updateEvent(updated)
+    return updated
+  }
+
+  return event
 }
 
 export function listEvents(): EventRecord[] {
@@ -83,6 +99,7 @@ function normalizeEventRecord(record: EventRecord): EventRecord {
     const parsed = record.configJson ? JSON.parse(record.configJson) : {}
     if (parsed && typeof parsed === 'object') {
       parsed.flows = normalizeFlows(parsed.flows)
+      parsed.display = normalizeDisplay(parsed.display)
       return {
         ...record,
         configJson: JSON.stringify(parsed)
@@ -94,6 +111,44 @@ function normalizeEventRecord(record: EventRecord): EventRecord {
   return {
     ...record,
     configJson: JSON.stringify({ ...defaultEventConfig })
+  }
+}
+
+function normalizeDisplay(display: unknown): EventConfig['display'] {
+  const base = defaultEventConfig.display ?? {
+    aspectRatio: '16:9',
+    contentScale: 'standard',
+    hiddenSections: {}
+  }
+  if (!display || typeof display !== 'object') {
+    return { ...base }
+  }
+  const candidate = display as Record<string, unknown>
+  const aspectRatio = typeof candidate.aspectRatio === 'string' && candidate.aspectRatio.trim()
+    ? candidate.aspectRatio.trim()
+    : base.aspectRatio
+  const contentScale =
+    candidate.contentScale === 'compact' || candidate.contentScale === 'standard' || candidate.contentScale === 'roomy'
+      ? candidate.contentScale
+      : base.contentScale
+  const hiddenSectionsCandidate = candidate.hiddenSections
+  const hiddenSections: Record<string, boolean> = {}
+  if (hiddenSectionsCandidate && typeof hiddenSectionsCandidate === 'object') {
+    ;['header', 'participants', 'footer', 'qr'].forEach((key) => {
+      const value = (hiddenSectionsCandidate as Record<string, unknown>)[key]
+      if (typeof value === 'boolean') {
+        hiddenSections[key] = value
+      }
+    })
+  }
+  const fullscreenTiling = typeof candidate.fullscreenTiling === 'boolean'
+    ? candidate.fullscreenTiling
+    : base.fullscreenTiling
+  return {
+    aspectRatio,
+    contentScale,
+    hiddenSections: Object.keys(hiddenSections).length ? hiddenSections : base.hiddenSections,
+    ...(fullscreenTiling !== undefined ? { fullscreenTiling } : {})
   }
 }
 
@@ -156,7 +211,8 @@ function normalizeFlowStep(flow: unknown): FlowStep | null {
         audioUrl: typeof media.audioUrl === 'string' ? media.audioUrl : undefined,
         backgroundColor:
           typeof media.backgroundColor === 'string' ? media.backgroundColor : undefined,
-        description: typeof media.description === 'string' ? media.description : undefined
+        description: typeof media.description === 'string' ? media.description : undefined,
+        fullScreen: media.fullScreen === true
       }
     }
   }

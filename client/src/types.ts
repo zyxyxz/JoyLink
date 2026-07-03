@@ -1,5 +1,6 @@
 export type StageState =
   | 'idle'
+  | 'lightboard-joining'
   | 'lightboard-running'
   | 'lightboard-winner'
   | 'race-countdown'
@@ -41,6 +42,11 @@ export interface PrizeGridSlot {
   imageUri?: string
   weight: number
   prizeId?: string
+}
+
+export interface PrizeGridSlotState extends PrizeGridSlot {
+  position: number
+  revealed: boolean
 }
 
 export interface PrizeConfig {
@@ -101,6 +107,23 @@ export interface MediaStepConfig {
   audioUrl?: string
   backgroundColor?: string
   description?: string
+  fullScreen?: boolean
+}
+
+export interface DisplayHiddenSections {
+  header?: boolean
+  participants?: boolean
+  footer?: boolean
+  qr?: boolean
+}
+
+export type DisplayContentScale = 'compact' | 'standard' | 'roomy'
+
+export interface DisplayConfig {
+  aspectRatio?: string
+  contentScale?: DisplayContentScale
+  hiddenSections?: DisplayHiddenSections
+  fullscreenTiling?: boolean // 平铺全屏布局，忽略比例，完全填充浏览器
 }
 
 export type FlowStep =
@@ -122,6 +145,79 @@ export type FlowStep =
       name: string
       media: MediaStepConfig
     }
+
+// ============ 新的 Session 和 Module 类型 ============
+
+export type ModuleType = 'lightboard' | 'race' | 'prize-grid' | 'music' | 'media'
+
+export type ModuleConfig =
+  | {
+      id: string
+      type: 'lightboard'
+      name: string
+      enabled: boolean
+      config: LightboardConfig
+    }
+  | {
+      id: string
+      type: 'race'
+      name: string
+      enabled: boolean
+      config: RaceConfig
+    }
+  | {
+      id: string
+      type: 'prize-grid'
+      name: string
+      enabled: boolean
+      config: {
+        gridSlots: PrizeGridSlot[]
+      }
+    }
+  | {
+      id: string
+      type: 'music'
+      name: string
+      enabled: boolean
+      config: MusicStepConfig
+    }
+  | {
+      id: string
+      type: 'media'
+      name: string
+      enabled: boolean
+      config: MediaStepConfig
+    }
+
+export interface SessionData {
+  lightboard?: {
+    winners: Array<{ participantId: string; displayName: string; timestamp: number }>
+  }
+  race?: {
+    results: Array<{ participantId: string; progress: number; rank: number; timestamp: number }>
+  }
+  prizeGrid?: {
+    slots: PrizeGridSlotState[]
+    selections: Array<{ participantId: string; slotId: string; prize: PrizeGridSlot; timestamp: number }>
+  }
+}
+
+export interface GameSession {
+  id: string
+  name: string
+  modules: ModuleConfig[]
+  data?: SessionData
+}
+
+export interface SessionRuntime {
+  id: string
+  name: string
+  activeModuleId?: string
+  activeModuleType?: ModuleType
+  data: SessionData
+}
+
+// ============ 旧的 Flow 类型（保留向后兼容）============
 
 export interface FlowRuntime {
   id: string
@@ -149,13 +245,15 @@ export interface EventConfig {
   lightboard: LightboardConfig
   race: RaceConfig
   prize: PrizeConfig
-  flows?: FlowStep[]
+  flows?: FlowStep[]  // 旧的，保留用于向后兼容
+  sessions?: GameSession[]  // 新的
   customTheme?: {
     primary: string
     secondary: string
     accent: string
     backgroundImage?: string
   }
+  display?: DisplayConfig
 }
 
 export interface EventState {
@@ -168,7 +266,8 @@ export interface EventState {
   participants: ParticipantState[]
   stage: StageState
   moduleData?: (Record<string, unknown> & {
-    flow?: FlowRuntime
+    flow?: FlowRuntime  // 旧的，保留用于向后兼容
+    session?: SessionRuntime  // 新的
     currentStep?: {
       id: string
       type: FlowStep['type']
@@ -177,5 +276,12 @@ export interface EventState {
     showQr?: boolean
     music?: MusicStepConfig
     media?: MediaStepConfig
+    prizeBoard?: {
+      slots: PrizeGridSlotState[]
+    }
+    slots?: PrizeGridSlotState[]
+    selectableSlotIds?: string[]
+    selectedSlotId?: string
+    prize?: PrizeGridSlotState
   })
 }

@@ -21,5 +21,15 @@ export const defaultEventConfig: EventConfig = {
       weight: 1
     }))
   },
-  flows: []
+  flows: [],
+  display: {
+    aspectRatio: '16:9',
+    contentScale: 'standard',
+    hiddenSections: {
+      header: false,
+      participants: false,
+      footer: false,
+      qr: false
+    }
+  }
 }

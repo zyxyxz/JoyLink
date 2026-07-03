@@ -3,21 +3,29 @@ import createError from 'http-errors'
 import {
   composeBroadcastState,
   getRuntime,
+  getPrizeBoard,
+  patchRuntime,
   setCurrentStep,
   setLastWinner,
   setRuntimeStage,
   setShowQr,
+  setPrizeSlotRevealState,
+  resetPrizeBoard,
+  syncPrizeBoardSlots,
   updateFlowState,
-  updateRaceState
+  updateRaceState,
+  updateSessionState,
+  getTopPrizeBoardSlots
 } from '../services/RuntimeStore.js'
 import {
   createParticipant,
+  findByAvatarUri,
   listByEvent,
   setOnline,
   updateParticipant
 } from '../repositories/ParticipantRepository.js'
 import { listPrizes } from '../repositories/PrizeRepository.js'
-import { selectEvent } from '../repositories/EventRepository.js'
+import { selectEvent, upsertConfig } from '../repositories/EventRepository.js'
 import { createDrawLog } from '../repositories/DrawLogRepository.js'
 import type {
   EventConfig,
@@ -30,6 +38,7 @@ import type {
   MusicStepConfig,
   ParticipantRecord,
   PrizeGridSlot,
+  PrizeGridSlotState,
   RaceConfig
 } from '../types.js'
 
@@ -60,6 +69,7 @@ interface PrizeGridOptions {
   flowContext?: FlowContext
   winnerId?: string
   winnerName?: string
+  replaceSlots?: boolean // 是否完全替换 slots（session 模式下为 true，避免混入其他 session 的数据）
 }
 
 interface PrizeRevealOptions {
@@ -234,16 +244,59 @@ function ensureInteractionStep(step: FlowStep): InteractionStep {
   throw createError(400, '该环节不是互动玩法')
 }
 
+function computeSelectableSlotIds(
+  boardSlots: PrizeGridSlotState[],
+  runtimeState: ReturnType<typeof getRuntime>,
+  candidateIds?: string[]
+): string[] {
+  const revealedSet = new Set(boardSlots.filter((slot) => slot.revealed).map((slot) => slot.id))
+  if (candidateIds && candidateIds.length) {
+    return candidateIds.filter((slotId) => !revealedSet.has(slotId))
+  }
+  if (
+    runtimeState.flow &&
+    runtimeState.flow.prizeModule === 'grid' &&
+    runtimeState.flow.remainingSlots
+  ) {
+    return runtimeState.flow.remainingSlots
+      .map((slot) => slot.id)
+      .filter((slotId) => !revealedSet.has(slotId))
+  }
+  return boardSlots.filter((slot) => !slot.revealed).map((slot) => slot.id)
+}
+
 function chooseRandomParticipant(participants: ParticipantRecord[]): ParticipantRecord {
   const index = Math.floor(Math.random() * participants.length)
   return participants[index]
 }
 
 function toOnlineParticipants(eventId: string): ParticipantRecord[] {
-  return listByEvent(eventId).filter((participant) => participant.isOnline === 1)
+  return listByEvent(eventId).filter(
+    (participant) =>
+      participant.isOnline === 1 && participant.avatarUri && participant.avatarUri.trim()
+  )
 }
 
 function startLightboard(io: Server, eventId: string, options?: LightboardOptions): void {
+  // 先进入扫码加入状态，而不是直接开始抽奖
+  const runtime = getRuntime(eventId)
+  const flow = runtime.flow && options?.flowContext ? runtime.flow : undefined
+
+  setRuntimeStage(eventId, 'lightboard-joining', {
+    module: 'lightboard',
+    flowId: options?.flowContext?.flowId,
+    flowRound: flow
+      ? { current: flow.currentRound, total: flow.totalRounds, name: flow.name }
+      : undefined
+  })
+  broadcastState(io, eventId)
+}
+
+function startLightboardCountdown(
+  io: Server,
+  eventId: string,
+  options?: LightboardOptions
+): void {
   const participants = toOnlineParticipants(eventId)
   if (!participants.length) {
     throw createError(400, '当前没有在线宾客，无法抽奖')
@@ -538,15 +591,50 @@ function stopRace(io: Server, eventId: string): void {
 
 function startPrizeGrid(io: Server, eventId: string, options?: PrizeGridOptions): void {
   const config = getEventConfig(eventId).prize
-  const slots = options?.slots ?? config.gridSlots ?? []
-  if (!slots.length) {
+  const configSlots = config.gridSlots ?? []
+  const optionSlots = options?.slots ?? []
+  const candidateSlots = optionSlots.length ? optionSlots : configSlots
+  if (!candidateSlots.length) {
     throw createError(400, '九宫格奖品未配置')
+  }
+
+  // 如果 replaceSlots 为 true（session 模式），完全替换 slots；否则合并（向后兼容）
+  let board: { slots: PrizeGridSlotState[] }
+  if (options?.replaceSlots) {
+    // 完全替换模式：只保留传入的 slots，保留 revealed 状态
+    const replacedSlots = optionSlots.map((slot, index) => ({
+      id: slot.id,
+      title: slot.title,
+      subtitle: slot.subtitle,
+      imageUri: slot.imageUri,
+      weight: slot.weight,
+      prizeId: slot.prizeId,
+      position: index + 1,
+      revealed: (slot as any).revealed ?? false
+    }))
+    patchRuntime(eventId, (state) => ({
+      ...state,
+      prizeBoard: { slots: replacedSlots }
+    }))
+    board = { slots: replacedSlots }
+  } else {
+    // 合并模式：向后兼容旧的行为
+    board = syncPrizeBoardSlots(eventId, optionSlots.length ? optionSlots : configSlots)
   }
   const runtime = getRuntime(eventId)
   const flow = runtime.flow && options?.flowContext ? runtime.flow : undefined
+  const candidateIds = optionSlots.length ? optionSlots.map((slot) => slot.id) : undefined
+  const stageSlots = getTopPrizeBoardSlots(board.slots)
+  const selectableSlotIds = computeSelectableSlotIds(stageSlots, runtime, candidateIds)
+
+  if (!selectableSlotIds.length) {
+    throw createError(400, '九宫格奖品已全部揭晓，请先重置再开启')
+  }
+
   setRuntimeStage(eventId, 'prize-selection', {
     module: 'prize-grid',
-    slots,
+    slots: stageSlots,
+    selectableSlotIds,
     winnerId: options?.winnerId,
     winnerName: options?.winnerName,
     flowId: options?.flowContext?.flowId,
@@ -554,8 +642,10 @@ function startPrizeGrid(io: Server, eventId: string, options?: PrizeGridOptions)
       ? { current: flow.currentRound, total: flow.totalRounds, name: flow.name }
       : undefined
   })
+
   broadcast(io, eventId, 'prize:grid:start', {
-    slots,
+    slots: stageSlots,
+    selectableSlotIds,
     winnerId: options?.winnerId,
     flowId: options?.flowContext?.flowId
   })
@@ -574,21 +664,42 @@ function revealPrize(
     return
   }
   const config = getEventConfig(eventId)
-  const slots = (runtime.moduleData?.slots as PrizeGridSlot[] | undefined) ?? config.prize.gridSlots ?? []
-  const slot = slots.find((item) => item.id === slotId)
-  if (!slot) {
+  const board =
+    getPrizeBoard(eventId) ??
+    syncPrizeBoardSlots(eventId, config.prize.gridSlots ?? [])
+  const targetSlot = board.slots.find((item) => item.id === slotId)
+  if (!targetSlot) {
     throw createError(404, '奖品格不存在')
   }
+  const updatedBoard = setPrizeSlotRevealState(eventId, targetSlot.id, true, targetSlot)
+  const updatedSlot = updatedBoard.slots.find((item) => item.id === targetSlot.id)
+  if (!updatedSlot) {
+    throw createError(404, '奖品格不存在')
+  }
+
+  // 如果是 session 模式，保存状态到 session.data
+  if (runtime.session) {
+    updateSessionPrizeGridData(eventId, updatedBoard.slots, {
+      participantId,
+      slotId: updatedSlot.id,
+      prize: updatedSlot,
+      timestamp: Date.now()
+    })
+  }
+
+  const stageSlots = getTopPrizeBoardSlots(updatedBoard.slots, updatedSlot.id)
+  const selectableSlotIds = computeSelectableSlotIds(stageSlots, runtime)
   setRuntimeStage(eventId, 'prize-reveal', {
     module: 'prize-grid',
-    slots,
-    selectedSlotId: slot.id,
-    prize: slot,
+    slots: stageSlots,
+    selectableSlotIds,
+    selectedSlotId: updatedSlot.id,
+    prize: updatedSlot,
     winnerId: participantId,
     flowId: options?.flowContext?.flowId
   })
   broadcast(io, eventId, 'prize:grid:reveal', {
-    slot,
+    slot: updatedSlot,
     winnerId: participantId,
     flowId: options?.flowContext?.flowId
   })
@@ -598,18 +709,43 @@ function revealPrize(
     module: 'prize-grid',
     payload: {
       winnerId: participantId,
-      slotId: slot.id,
-      prize: slot,
+      slotId: updatedSlot.id,
+      prize: updatedSlot,
       flowId: options?.flowContext?.flowId
     }
   })
   if (options?.flowContext) {
-    completeFlowRound(io, eventId, options.flowContext, slot)
+    completeFlowRound(io, eventId, options.flowContext, updatedSlot)
   }
 }
 
 function stopPrize(io: Server, eventId: string): void {
   setRuntimeStage(eventId, 'idle')
+  broadcastState(io, eventId)
+}
+
+function refreshPrizeStage(io: Server, eventId: string): void {
+  const runtime = getRuntime(eventId)
+  if (runtime.stage !== 'prize-selection' && runtime.stage !== 'prize-reveal') {
+    broadcastState(io, eventId)
+    return
+  }
+  const board = getPrizeBoard(eventId)
+  if (!board) {
+    broadcastState(io, eventId)
+    return
+  }
+  const currentSelected = runtime.moduleData?.['selectedSlotId'] as string | undefined
+  const stageSlots = getTopPrizeBoardSlots(board.slots, currentSelected)
+  const selectableSlotIds = computeSelectableSlotIds(stageSlots, runtime)
+  patchRuntime(eventId, (state) => ({
+    ...state,
+    moduleData: {
+      ...state.moduleData,
+      slots: stageSlots.map((slot) => ({ ...slot })),
+      selectableSlotIds
+    }
+  }))
   broadcastState(io, eventId)
 }
 
@@ -979,6 +1115,271 @@ function stopFlow(io: Server, eventId: string): void {
   broadcastState(io, eventId)
 }
 
+// ============ 新的 Session 管理函数 ============
+
+function updateSessionPrizeGridData(
+  eventId: string,
+  slots: PrizeGridSlotState[],
+  selection: {
+    participantId: string
+    slotId: string
+    prize: PrizeGridSlotState
+    timestamp: number
+  }
+): void {
+  const runtime = getRuntime(eventId)
+  const session = runtime.session
+  if (!session) return
+
+  updateSessionState(eventId, (current) => {
+    if (!current) return current
+
+    const currentData = current.data.prizeGrid || { slots: [], selections: [] }
+
+    return {
+      ...current,
+      data: {
+        ...current.data,
+        prizeGrid: {
+          slots: slots.map(s => ({ ...s })),
+          selections: [...currentData.selections, selection]
+        }
+      }
+    }
+  })
+
+  // 同时保存到数据库（更新 event config 中的 session data）
+  const config = getEventConfig(eventId)
+  if (config.sessions) {
+    const sessionIndex = config.sessions.findIndex(s => s.id === session.id)
+    if (sessionIndex >= 0) {
+      const updatedSessions = [...config.sessions]
+      updatedSessions[sessionIndex] = {
+        ...updatedSessions[sessionIndex],
+        data: {
+          ...updatedSessions[sessionIndex].data,
+          prizeGrid: {
+            slots: slots.map(s => ({ ...s })),
+            selections: [...(updatedSessions[sessionIndex].data?.prizeGrid?.selections || []), selection]
+          }
+        }
+      }
+
+      upsertConfig(eventId, (cfg) => ({
+        ...cfg,
+        sessions: updatedSessions
+      }))
+    }
+  }
+}
+
+function startSession(io: Server, eventId: string, sessionId: string): void {
+  const config = getEventConfig(eventId)
+  const session = config.sessions?.find(s => s.id === sessionId)
+  if (!session) {
+    throw createError(404, '环节不存在')
+  }
+
+  const runtime = getRuntime(eventId)
+  if (runtime.session) {
+    throw createError(409, '已有环节运行中，请先停止')
+  }
+
+  // 初始化 session 运行时状态
+  updateSessionState(eventId, () => ({
+    id: session.id,
+    name: session.name,
+    data: session.data ?? {}
+  }))
+
+  setShowQr(eventId, true)
+  broadcastState(io, eventId)
+}
+
+function stopSession(io: Server, eventId: string): void {
+  clearAllTimers(eventId)
+  updateSessionState(eventId, () => undefined)
+  updateRaceState(eventId, () => undefined)
+  setRuntimeStage(eventId, 'idle')
+  setShowQr(eventId, false)
+  broadcastState(io, eventId)
+}
+
+function startModule(io: Server, eventId: string, moduleId: string): void {
+  const runtime = getRuntime(eventId)
+  const session = runtime.session
+  if (!session) {
+    throw createError(400, '请先启动环节')
+  }
+
+  const config = getEventConfig(eventId)
+  const sessionConfig = config.sessions?.find(s => s.id === session.id)
+  if (!sessionConfig) {
+    throw createError(404, '环节配置不存在')
+  }
+
+  const module = sessionConfig.modules.find(m => m.id === moduleId)
+  if (!module) {
+    throw createError(404, '模块不存在')
+  }
+
+  if (!module.enabled) {
+    throw createError(400, '模块已禁用')
+  }
+
+  // 更新 session 的 activeModule
+  updateSessionState(eventId, (current) =>
+    current
+      ? {
+          ...current,
+          activeModuleId: moduleId,
+          activeModuleType: module.type
+        }
+      : current
+  )
+
+  // 根据模块类型启动相应的模块
+  switch (module.type) {
+    case 'lightboard':
+      startLightboard(io, eventId, {
+        overrides: module.config
+      })
+      break
+    case 'race':
+      startRace(io, eventId, {
+        overrides: module.config
+      })
+      break
+    case 'prize-grid':
+      // 使用 session 的 prizeGrid 数据中的 slots，如果没有则使用配置初始化
+      const prizeGridConfig = module.config as any
+      const configSlots = prizeGridConfig?.gridSlots || []
+
+      if (configSlots.length === 0) {
+        throw createError(400, '九宫格奖品未配置')
+      }
+
+      // 如果 session.data.prizeGrid.slots 已存在（已有保存的状态），使用它
+      const existingSessionSlots = session.data.prizeGrid?.slots
+      let slotsToUse: any[]
+
+      // 验证已有数据是否匹配当前配置
+      const configSlotIds = new Set(configSlots.map((s: any) => s.id))
+      const existingSlotIds = existingSessionSlots?.map((s: any) => s.id) || []
+      const dataMatchesConfig = existingSessionSlots &&
+        existingSessionSlots.length === configSlots.length &&
+        existingSlotIds.every((id: string) => configSlotIds.has(id))
+
+      if (existingSessionSlots && existingSessionSlots.length > 0 && dataMatchesConfig) {
+        // 已有状态且数据匹配，直接使用（保持 revealed 状态）
+        console.log('[startModule] Using existing session slots with states')
+        slotsToUse = existingSessionSlots.map(s => ({
+          id: s.id,
+          title: s.title,
+          subtitle: s.subtitle,
+          imageUri: s.imageUri,
+          weight: s.weight,
+          prizeId: s.prizeId,
+          revealed: s.revealed
+        }))
+      } else {
+        // 数据不匹配或首次启动，重新初始化
+        if (existingSessionSlots && existingSessionSlots.length > 0) {
+          console.log('[startModule] Existing data does not match config, reinitializing')
+        } else {
+          console.log('[startModule] Initializing prize-grid with config, all covered')
+        }
+        slotsToUse = configSlots.map((slot: any) => ({
+          id: slot.id,
+          title: slot.title,
+          subtitle: slot.subtitle || '',
+          imageUri: slot.imageUri,
+          weight: slot.weight || 1,
+          prizeId: slot.prizeId,
+          revealed: false // 默认全部盖上
+        }))
+
+        // 保存初始状态到 session.data
+        updateSessionState(eventId, (current) =>
+          current
+            ? {
+                ...current,
+                data: {
+                  ...current.data,
+                  prizeGrid: {
+                    slots: slotsToUse,
+                    selections: []
+                  }
+                }
+              }
+            : current
+        )
+
+        // 同时保存到数据库
+        upsertConfig(eventId, (cfg) => {
+          const sessions = cfg.sessions || []
+          const sessionIndex = sessions.findIndex(s => s.id === session.id)
+          if (sessionIndex >= 0) {
+            const updatedSessions = [...sessions]
+            updatedSessions[sessionIndex] = {
+              ...updatedSessions[sessionIndex],
+              data: {
+                ...updatedSessions[sessionIndex].data,
+                prizeGrid: {
+                  slots: slotsToUse,
+                  selections: []
+                }
+              }
+            }
+            return { ...cfg, sessions: updatedSessions }
+          }
+          return cfg
+        })
+      }
+
+      // 启动九宫格，传入带状态的 slots
+      console.log('[startModule] Starting prize-grid with', slotsToUse.length, 'slots')
+      startPrizeGrid(io, eventId, { slots: slotsToUse, replaceSlots: true })
+      break
+    case 'music':
+      setRuntimeStage(eventId, 'music-playing', {
+        module: 'music',
+        music: module.config
+      })
+      broadcastState(io, eventId)
+      break
+    case 'media':
+      setRuntimeStage(eventId, 'media-playing', {
+        module: 'media',
+        media: module.config
+      })
+      broadcastState(io, eventId)
+      break
+    default:
+      throw createError(400, '不支持的模块类型')
+  }
+}
+
+function stopModule(io: Server, eventId: string): void {
+  const runtime = getRuntime(eventId)
+  if (runtime.session) {
+    updateSessionState(eventId, (current) =>
+      current
+        ? {
+            ...current,
+            activeModuleId: undefined,
+            activeModuleType: undefined
+          }
+        : current
+    )
+  }
+
+  clearAllTimers(eventId)
+  updateRaceState(eventId, () => undefined)
+  setRuntimeStage(eventId, 'idle')
+  broadcastState(io, eventId)
+}
+
 export function setupSocket(io: Server): void {
   io.on('connection', (socket: Socket) => {
     try {
@@ -999,14 +1400,40 @@ export function setupSocket(io: Server): void {
     socket.on('participant:join', (payload, ack) => {
       const { eventId } = socket.data as SocketData
       try {
-        const participant = createParticipant({
-          eventId,
-          displayName: payload.displayName,
-          blessing: payload.blessing,
-          lightColor: payload.lightColor,
-          avatarUri: payload.avatarUri,
-          metadata: payload.metadata
-        })
+        // 强制要求微信授权信息
+        if (!payload.avatarUri || !payload.avatarUri.trim()) {
+          console.warn('[participant:join] Rejected: missing WeChat avatar')
+          ack?.({ error: 'wechat_auth_required' })
+          return
+        }
+
+        // 检查是否已存在相同微信用户（相同 avatarUri）
+        const existing = findByAvatarUri(eventId, payload.avatarUri)
+
+        let participant: ParticipantRecord
+        if (existing) {
+          // 已存在，更新信息并设为在线
+          console.log('[participant:join] Reusing existing participant:', existing.id)
+          participant = updateParticipant(existing.id, {
+            displayName: payload.displayName,
+            blessing: payload.blessing,
+            lightColor: payload.lightColor,
+            avatarUri: payload.avatarUri,
+            metadata: payload.metadata
+          })
+          setOnline(existing.id, true)
+        } else {
+          // 新用户，创建记录
+          participant = createParticipant({
+            eventId,
+            displayName: payload.displayName,
+            blessing: payload.blessing,
+            lightColor: payload.lightColor,
+            avatarUri: payload.avatarUri,
+            metadata: payload.metadata
+          })
+        }
+
         socket.data.participantId = participant.id
         socket.join(participantRoomName(eventId, participant.id))
         broadcastState(io, eventId)
@@ -1069,6 +1496,108 @@ export function setupSocket(io: Server): void {
         console.error(error)
         const message = error instanceof Error ? error.message : '操作失败'
         socket.emit('toast', { type: 'error', message })
+        ack?.({ error: message })
+      }
+    })
+
+    socket.on('prize:grid:board:update', (payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const body = (payload ?? {}) as { action?: string; slotId?: string }
+        const { action, slotId } = body
+        if (!action) {
+          throw createError(400, '缺少操作类型')
+        }
+
+        // Get slots from session data (if in session mode) or global config (backwards compatibility)
+        const runtime = getRuntime(data.eventId)
+        const activeSession = runtime.session
+        let configSlots: any[] = []
+
+        if (activeSession && activeSession.data.prizeGrid?.slots) {
+          // Session mode: use session's slots
+          configSlots = activeSession.data.prizeGrid.slots
+        } else {
+          // Global config mode (backwards compatibility)
+          const prizeConfig = getEventConfig(data.eventId).prize
+          configSlots = prizeConfig.gridSlots ?? []
+        }
+
+        switch (action) {
+          case 'reset': {
+            resetPrizeBoard(data.eventId, configSlots)
+            break
+          }
+          case 'cover':
+          case 'reveal': {
+            if (!slotId || typeof slotId !== 'string') {
+              throw createError(400, '缺少奖品格 ID')
+            }
+            const board = getPrizeBoard(data.eventId)
+            const slotDetails =
+              board?.slots.find((slot) => slot.id === slotId) ??
+              configSlots.find((slot) => slot.id === slotId)
+            if (!slotDetails) {
+              throw createError(404, '奖品格不存在')
+            }
+            const revealed = action === 'reveal'
+            setPrizeSlotRevealState(data.eventId, slotId, revealed, slotDetails)
+
+            // Save updated state to session.data in database
+            if (activeSession) {
+              const updatedBoard = getPrizeBoard(data.eventId)
+              if (updatedBoard) {
+                // Update session state (runtime)
+                updateSessionState(data.eventId, (current) =>
+                  current ? {
+                    ...current,
+                    data: {
+                      ...current.data,
+                      prizeGrid: {
+                        slots: updatedBoard.slots,
+                        selections: current.data.prizeGrid?.selections || []
+                      }
+                    }
+                  } : current
+                )
+
+                // Save to database
+                upsertConfig(data.eventId, (cfg) => {
+                  const sessions = cfg.sessions || []
+                  const sessionIndex = sessions.findIndex(s => s.id === activeSession.id)
+                  if (sessionIndex >= 0) {
+                    const updatedSessions = [...sessions]
+                    updatedSessions[sessionIndex] = {
+                      ...updatedSessions[sessionIndex],
+                      data: {
+                        ...updatedSessions[sessionIndex].data,
+                        prizeGrid: {
+                          slots: updatedBoard.slots,
+                          selections: updatedSessions[sessionIndex].data?.prizeGrid?.selections || []
+                        }
+                      }
+                    }
+                    return { ...cfg, sessions: updatedSessions }
+                  }
+                  return cfg
+                })
+              }
+            }
+            break
+          }
+          default:
+            throw createError(400, '未知的九宫格操作')
+        }
+
+        refreshPrizeStage(io, data.eventId)
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '操作失败'
         ack?.({ error: message })
       }
     })
@@ -1148,6 +1677,195 @@ export function setupSocket(io: Server): void {
         ack?.({ prizes })
       } catch (error) {
         ack?.({ error: 'unable_to_fetch_prizes' })
+      }
+    })
+
+    socket.on('session:start', (payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const { sessionId } = payload
+        if (!sessionId) {
+          throw createError(400, '缺少环节 ID')
+        }
+        startSession(io, data.eventId, sessionId)
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '启动环节失败'
+        socket.emit('toast', { type: 'error', message })
+        ack?.({ error: message })
+      }
+    })
+
+    socket.on('session:stop', (_payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      stopSession(io, data.eventId)
+      ack?.({ ok: true })
+    })
+
+    socket.on('module:start', (payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const { moduleId } = payload
+        if (!moduleId) {
+          throw createError(400, '缺少模块 ID')
+        }
+        startModule(io, data.eventId, moduleId)
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '启动模块失败'
+        socket.emit('toast', { type: 'error', message })
+        ack?.({ error: message })
+      }
+    })
+
+    socket.on('module:stop', (_payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      stopModule(io, data.eventId)
+      ack?.({ ok: true })
+    })
+
+    // 灯牌抽奖控制：显示二维码和宾客加入
+    socket.on('lightboard:show-qr', (_payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        setRuntimeStage(data.eventId, 'lightboard-joining', {
+          module: 'lightboard'
+        })
+        setShowQr(data.eventId, true)
+        broadcastState(io, data.eventId)
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '操作失败'
+        ack?.({ error: message })
+      }
+    })
+
+    // 灯牌抽奖控制：手动开始抽奖（闪烁）
+    socket.on('lightboard:manual-start', (_payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const participants = toOnlineParticipants(data.eventId)
+        if (!participants.length) {
+          throw createError(400, '当前没有在线宾客，无法抽奖')
+        }
+        const config = getEventConfig(data.eventId).lightboard
+        setRuntimeStage(data.eventId, 'lightboard-running', {
+          module: 'lightboard',
+          palette: config.shimmerPalette,
+          manualMode: true // 标记为手动模式，不自动倒计时
+        })
+        broadcast(io, data.eventId, 'lightboard:start', {
+          palette: config.shimmerPalette,
+          shimmerDurationMs: config.shimmerDurationMs,
+          manualMode: true
+        })
+        broadcastState(io, data.eventId)
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '启动失败'
+        ack?.({ error: message })
+      }
+    })
+
+    // 灯牌抽奖控制：手动停止抽奖（选出获奖人）
+    socket.on('lightboard:manual-stop', (_payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const runtime = getRuntime(data.eventId)
+        if (runtime.stage !== 'lightboard-running') {
+          throw createError(400, '当前不在抽奖中')
+        }
+        const participants = toOnlineParticipants(data.eventId)
+        if (!participants.length) {
+          throw createError(400, '没有可选的宾客')
+        }
+        const winner = chooseRandomParticipant(participants)
+        const config = getEventConfig(data.eventId).lightboard
+        setLastWinner(data.eventId, {
+          participantId: winner.id,
+          displayName: winner.displayName,
+          source: 'lightboard'
+        })
+        setRuntimeStage(data.eventId, 'lightboard-winner', {
+          module: 'lightboard',
+          winnerId: winner.id,
+          winnerName: winner.displayName,
+          blessing: winner.blessing,
+          lightColor: winner.lightColor
+        })
+        broadcast(io, data.eventId, 'lightboard:winner', {
+          winnerId: winner.id,
+          winnerName: winner.displayName
+        })
+        io
+          .to(participantRoomName(data.eventId, winner.id))
+          .emit('lightboard:win', { winnerId: winner.id })
+        broadcastState(io, data.eventId)
+        createDrawLog({
+          eventId: data.eventId,
+          module: 'lightboard',
+          payload: {
+            winnerId: winner.id,
+            winnerName: winner.displayName
+          }
+        })
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '停止失败'
+        ack?.({ error: message })
+      }
+    })
+
+    // 灯牌抽奖控制：倒计时开始抽奖
+    socket.on('lightboard:countdown-start', (payload, ack) => {
+      const data = socket.data as SocketData
+      if (data.role !== 'admin') {
+        ack?.({ error: 'not_allowed' })
+        return
+      }
+      try {
+        const { countdownSeconds } = payload || {}
+        startLightboardCountdown(io, data.eventId, {
+          overrides: countdownSeconds ? { countdownSeconds } : undefined
+        })
+        ack?.({ ok: true })
+      } catch (error) {
+        console.error(error)
+        const message = error instanceof Error ? error.message : '启动失败'
+        ack?.({ error: message })
       }
     })
 

@@ -8,6 +8,9 @@ const insertStmt = db.prepare(
 const listStmt = db.prepare(
   'SELECT * FROM draw_logs WHERE event_id = ? ORDER BY created_at DESC LIMIT ?'
 )
+const deleteAllStmt = db.prepare(
+  'DELETE FROM draw_logs WHERE event_id = ?'
+)
 
 export interface CreateDrawLogInput {
   eventId: string
@@ -29,4 +32,8 @@ export function createDrawLog(input: CreateDrawLogInput): DrawLogRecord {
 
 export function listDrawLogs(eventId: string, limit = 20): DrawLogRecord[] {
   return listStmt.all(eventId, limit) as DrawLogRecord[]
+}
+
+export function deleteAllDrawLogs(eventId: string): void {
+  deleteAllStmt.run(eventId)
 }

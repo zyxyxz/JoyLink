@@ -6,14 +6,38 @@ import { useEventSocket } from '../../hooks/useEventSocket.ts'
 import type {
   FlowRuntime,
   ParticipantState,
-  PrizeGridSlot,
+  PrizeGridSlotState,
   MusicStepConfig,
   MediaStepConfig,
-  FlowStep
+  FlowStep,
+  DisplayConfig,
+  DisplayContentScale
 } from '../../types.ts'
 import './screen.css'
 
 const EMPTY_PARTICIPANTS: ParticipantState[] = []
+
+const STAGE_SCALE_MAP: Record<DisplayContentScale, number> = {
+  compact: 0.92,
+  standard: 1,
+  roomy: 1.08
+}
+
+function parseAspectRatioString(aspectRatio?: string): { width: number; height: number } {
+  if (typeof aspectRatio !== 'string') {
+    return { width: 16, height: 9 }
+  }
+  const match = aspectRatio.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)$/)
+  if (!match) {
+    return { width: 16, height: 9 }
+  }
+  const width = Number.parseFloat(match[1])
+  const height = Number.parseFloat(match[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { width: 16, height: 9 }
+  }
+  return { width, height }
+}
 
 function ParticipantCard({ participant }: { participant: ParticipantState }) {
   return (
@@ -25,6 +49,15 @@ function ParticipantCard({ participant }: { participant: ParticipantState }) {
       animate={{ opacity: 1, scale: 1 }}
       transition={{ duration: 0.4 }}
     >
+      {participant.avatarUri ? (
+        <div className="participant-avatar-wrapper">
+          <img
+            src={participant.avatarUri}
+            alt={participant.displayName}
+            className="participant-avatar"
+          />
+        </div>
+      ) : null}
       <strong>{participant.displayName}</strong>
       {participant.blessing ? <span>{participant.blessing}</span> : null}
       {participant.isWinner ? <em>幸运嘉宾</em> : null}
@@ -33,20 +66,40 @@ function ParticipantCard({ participant }: { participant: ParticipantState }) {
 }
 
 function renderPrizeGrid(
-  slots: PrizeGridSlot[] = [],
-  selectedSlotId?: string
+  slots: PrizeGridSlotState[] = [],
+  selectedSlotId?: string,
+  selectableSlotIds: string[] = []
 ): JSX.Element {
+  const selectableSet = new Set(selectableSlotIds)
+  const orderedSlots = [...slots].sort(
+    (a, b) => a.position - b.position || a.id.localeCompare(b.id)
+  )
   return (
     <div className="screen-grid-9">
-      {slots.map((slot) => (
-        <div
-          key={slot.id}
-          className={`grid-cell ${selectedSlotId === slot.id ? 'selected' : ''}`}
-        >
-          <span>{slot.title}</span>
-          {slot.subtitle ? <p>{slot.subtitle}</p> : null}
-        </div>
-      ))}
+      {orderedSlots.map((slot, index) => {
+        const slotNumber = slot.position ?? index + 1
+        const isSelected = selectedSlotId === slot.id
+        const isRevealed = slot.revealed || isSelected
+        return (
+          <div
+            key={slot.id}
+            className="grid-cell"
+            data-revealed={isRevealed ? 'true' : undefined}
+            data-selected={isSelected ? 'true' : undefined}
+            data-selectable={selectableSet.has(slot.id) ? 'true' : undefined}
+          >
+            <div className="grid-cell-inner">
+              <div className="grid-face grid-cover">
+                <span className="grid-number">{slotNumber}</span>
+              </div>
+              <div className="grid-face grid-prize">
+                <span className="grid-prize-title">{slot.title}</span>
+                {slot.subtitle ? <p className="grid-prize-subtitle">{slot.subtitle}</p> : null}
+              </div>
+            </div>
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -75,7 +128,46 @@ export function ScreenView() {
   }
   const activeFlow = moduleData.flow
   const currentStep = moduleData.currentStep
-  const showQr = moduleData.showQr === true
+  const displayConfig = state?.event.config.display as DisplayConfig | undefined
+  const { width: aspectWidth, height: aspectHeight } = useMemo(
+    () => parseAspectRatioString(displayConfig?.aspectRatio),
+    [displayConfig?.aspectRatio]
+  )
+  const ratioNumeric = aspectHeight === 0 ? 16 / 9 : aspectWidth / aspectHeight
+  const fullscreenTiling = displayConfig?.fullscreenTiling === true
+  const stageWrapperStyle = useMemo(
+    () => {
+      if (fullscreenTiling) {
+        // 平铺模式：100% 填充浏览器窗口
+        return {
+          '--stage-aspect': 'auto',
+          '--stage-ratio': 'auto',
+          width: '100vw',
+          height: '100vh',
+          aspectRatio: 'auto'
+        } as CSSProperties
+      }
+      // 正常模式：按比例缩放
+      return {
+        '--stage-aspect': `${aspectWidth} / ${aspectHeight}`,
+        '--stage-ratio': `${ratioNumeric}`,
+        aspectRatio: `${aspectWidth} / ${aspectHeight}`
+      } as CSSProperties
+    },
+    [aspectWidth, aspectHeight, ratioNumeric, fullscreenTiling]
+  )
+  const contentScale: DisplayContentScale = displayConfig?.contentScale && STAGE_SCALE_MAP[displayConfig.contentScale]
+    ? displayConfig.contentScale
+    : 'standard'
+  const hideHeader = displayConfig?.hiddenSections?.header === true
+  const hideParticipants = displayConfig?.hiddenSections?.participants === true
+  const hideFooter = displayConfig?.hiddenSections?.footer === true
+  const hideQr = displayConfig?.hiddenSections?.qr === true
+  const showHeader = !hideHeader
+  const showParticipants = !hideParticipants
+  const showFooter = !hideFooter
+  const showQr = moduleData.showQr === true && !hideQr
+  const stageClassName = `screen-stage scale-${contentScale}`
   const musicConfig = moduleData.music as MusicStepConfig | undefined
   const mediaConfig = moduleData.media as MediaStepConfig | undefined
   const countdownEndsAt = moduleData.countdownEndsAt as number | undefined
@@ -83,11 +175,13 @@ export function ScreenView() {
     ? Math.max(0, Math.ceil((countdownEndsAt - now) / 1000))
     : undefined
   const winnerName = moduleData.winnerName as string | undefined
-  const prizeSlot = moduleData.prize as PrizeGridSlot | undefined
-  const slots = moduleData.slots as PrizeGridSlot[] | undefined
+  const slotStates = moduleData.slots as PrizeGridSlotState[] | undefined
+  const selectableSlotIds = moduleData.selectableSlotIds as string[] | undefined
+  const prizeSlot = moduleData.prize as PrizeGridSlotState | undefined
   const selectedSlotId = moduleData.selectedSlotId as string | undefined
   const raceProgressTarget =
     (moduleData.race as { targetShakes?: number } | undefined)?.targetShakes ?? 100
+  const mediaFullScreen = mediaConfig?.fullScreen === true
 
   const raceParticipants = useMemo(() => {
     if (!onlineParticipants.length) return []
@@ -110,6 +204,8 @@ export function ScreenView() {
 
   const headline = useMemo(() => {
     switch (state?.stage) {
+      case 'lightboard-joining':
+        return '灯牌抽奖 · 扫码加入'
       case 'lightboard-running':
         return '灯牌抽奖 · 倒计时'
       case 'lightboard-winner':
@@ -134,21 +230,56 @@ export function ScreenView() {
   }, [state?.stage, state?.event.name])
 
   return (
-    <div className="screen-root">
+    <div className={`screen-root ${fullscreenTiling ? 'fullscreen-tiling' : ''}`}>
       <div className="screen-overlay" />
-      <header className="screen-header">
-        <motion.h1 layout>{headline}</motion.h1>
-        <p>
-          活动 ID：{eventId} · 在线宾客 {onlineParticipants.length}
-        </p>
-        {activeFlow ? (
-          <p className="screen-flow">玩法：{activeFlow.name} · 第 {activeFlow.currentRound}/{activeFlow.totalRounds} 轮</p>
-        ) : currentStep ? (
-          <p className="screen-flow">当前环节：{currentStep.name}</p>
-        ) : null}
-      </header>
-      <main className="screen-main">
-        <AnimatePresence mode="wait">
+      <div className="screen-stage-wrapper" style={stageWrapperStyle}>
+        <div className="screen-stage-sizer">
+          <div className={stageClassName}>
+            {showHeader ? (
+              <header className="screen-header">
+                <motion.h1 layout>{headline}</motion.h1>
+                <p>
+                  活动 ID：{eventId} · 在线宾客 {onlineParticipants.length}
+                </p>
+                {activeFlow ? (
+                  <p className="screen-flow">玩法：{activeFlow.name} · 第 {activeFlow.currentRound}/{activeFlow.totalRounds} 轮</p>
+                ) : currentStep ? (
+                  <p className="screen-flow">当前环节：{currentStep.name}</p>
+                ) : null}
+              </header>
+            ) : null}
+            <main className="screen-main">
+              <AnimatePresence mode="wait">
+          {state?.stage === 'lightboard-joining' ? (
+            <motion.div
+              key="lightboard-joining"
+              className="lightboard-joining"
+              initial={{ opacity: 0, scale: 0.9 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+            >
+              <h2 style={{fontSize: 'clamp(2rem, 4vw, 3rem)', marginBottom: '2rem'}}>扫码加入灯牌抽奖</h2>
+              {showQr && eventId ? (
+                <div style={{
+                  backgroundColor: 'white',
+                  padding: '2rem',
+                  borderRadius: '24px',
+                  display: 'inline-block',
+                  boxShadow: '0 8px 32px rgba(0,0,0,0.15)'
+                }}>
+                  <QRCode
+                    value={`${window.location.origin}/mobile/${eventId}`}
+                    size={Math.min(window.innerWidth * 0.35, 400)}
+                    level="M"
+                  />
+                </div>
+              ) : null}
+              <p style={{marginTop: '2rem', fontSize: '1.5rem', opacity: 0.9}}>
+                已加入：{onlineParticipants.length} 人
+              </p>
+            </motion.div>
+          ) : null}
+
           {state?.stage === 'lightboard-running' ? (
             <motion.div
               key="lightboard-running"
@@ -161,6 +292,31 @@ export function ScreenView() {
                 <span>{countdownSeconds ?? '…'}</span>
                 <p>幸福闪耀倒计时</p>
               </div>
+              {participants.length > 0 ? (
+                <div className="participant-avatar-wall">
+                  {participants.map((participant) => (
+                    <motion.div
+                      key={participant.id}
+                      className="avatar-wall-item"
+                      initial={{ opacity: 0, scale: 0.5 }}
+                      animate={{ opacity: 1, scale: 1 }}
+                      transition={{ duration: 0.3 }}
+                    >
+                      {participant.avatarUri ? (
+                        <img
+                          src={participant.avatarUri}
+                          alt={participant.displayName}
+                          className="avatar-wall-img"
+                        />
+                      ) : (
+                        <div className="avatar-wall-placeholder">
+                          {participant.displayName.slice(0, 2)}
+                        </div>
+                      )}
+                    </motion.div>
+                  ))}
+                </div>
+              ) : null}
             </motion.div>
           ) : null}
 
@@ -223,9 +379,10 @@ export function ScreenView() {
                 <h2>{winnerName ?? '获奖嘉宾'}</h2>
                 <p>请选择你心仪的礼物</p>
               </div>
-              {renderPrizeGrid(slots, selectedSlotId)}
+              {renderPrizeGrid(slotStates ?? [], selectedSlotId, selectableSlotIds ?? [])}
               {state?.stage === 'prize-reveal' && prizeSlot ? (
                 <div className="prize-reveal-card">
+                  <span className="prize-reveal-number">幸运编号 {prizeSlot.position ?? '-'}</span>
                   <h3>{prizeSlot.title}</h3>
                   {prizeSlot.subtitle ? <p>{prizeSlot.subtitle}</p> : null}
                 </div>
@@ -267,14 +424,14 @@ export function ScreenView() {
           {state?.stage === 'media-playing' ? (
             <motion.div
               key="media"
-              className="media-stage"
+              className={mediaFullScreen ? 'media-stage media-stage-fullscreen' : 'media-stage'}
               style={mediaConfig?.backgroundColor ? { background: mediaConfig.backgroundColor } : undefined}
               initial={{ opacity: 0, y: 35 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -25 }}
             >
               <h2>{currentStep?.name ?? '精彩瞬间'}</h2>
-              <div className="media-viewer">
+              <div className={mediaFullScreen ? 'media-viewer media-viewer-fullscreen' : 'media-viewer'}>
                 {mediaConfig?.mode === 'video' ? (
                   mediaConfig?.videoUrl ? (
                     <video
@@ -321,43 +478,45 @@ export function ScreenView() {
               <p>等待下一轮互动开启，幸福累积中…</p>
             </motion.div>
           ) : null}
-        </AnimatePresence>
+              </AnimatePresence>
 
-        {state?.stage === 'race-running' ||
-        state?.stage === 'race-finished' ||
-        state?.stage === 'music-playing' ||
-        state?.stage === 'media-playing'
-          ? null
-          : (
-            <div className="screen-grid">
-              {onlineParticipants.length === 0 ? (
-                <p className="screen-empty">请宾客扫码加入互动</p>
-              ) : (
-                onlineParticipants.map((participant) => (
-                  <ParticipantCard key={participant.id} participant={participant} />
-                ))
-              )}
-            </div>
-          )}
-      </main>
-      <AnimatePresence>
-        {showQr && joinUrl ? (
-          <motion.div
-            key="screen-qr"
-            className="screen-qr"
-            initial={{ opacity: 0, scale: 0.85 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.9 }}
-          >
-            <h3>扫码加入互动</h3>
-            <div className="screen-qr-code">
-              <QRCode value={joinUrl} size={160} bgColor="#ffffff" fgColor="#2f1741" />
-            </div>
-            <p>{joinUrl}</p>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
-      <footer className="screen-footer">JoyLink · 婚礼互动时刻</footer>
+              {showParticipants &&
+              state?.stage !== 'race-running' &&
+              state?.stage !== 'race-finished' &&
+              state?.stage !== 'music-playing' &&
+              state?.stage !== 'media-playing' ? (
+                <div className="screen-grid">
+                  {onlineParticipants.length === 0 ? (
+                    <p className="screen-empty">请宾客扫码加入互动</p>
+                  ) : (
+                    onlineParticipants.map((participant) => (
+                      <ParticipantCard key={participant.id} participant={participant} />
+                    ))
+                  )}
+                </div>
+              ) : null}
+            </main>
+            {showFooter ? <footer className="screen-footer">JoyLink · 婚礼互动时刻</footer> : null}
+          </div>
+          <AnimatePresence>
+            {showQr && joinUrl ? (
+              <motion.div
+                key="screen-qr"
+                className="screen-qr"
+                initial={{ opacity: 0, scale: 0.85 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.9 }}
+              >
+                <h3>扫码加入互动</h3>
+                <div className="screen-qr-code">
+                  <QRCode value={joinUrl} size={160} bgColor="#ffffff" fgColor="#2f1741" />
+                </div>
+                <p>{joinUrl}</p>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
+        </div>
+      </div>
     </div>
   )
 }

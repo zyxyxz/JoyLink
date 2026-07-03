@@ -13,9 +13,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const app = express()
 
+const corsOrigin = env.clientOrigin === '*' ? true : env.clientOrigin
+
 app.use(
   cors({
-    origin: env.clientOrigin === '*' ? undefined : env.clientOrigin,
+    origin: corsOrigin,
     credentials: true
   })
 )

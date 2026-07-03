@@ -25,7 +25,10 @@ function mapParticipant(record: ParticipantRecord): ParticipantState {
 export function buildEventState(eventId: string): EventState {
   const event = selectEvent(eventId)
   const config = JSON.parse(event.configJson) as EventConfig
-  const participants = listParticipants(eventId).map(mapParticipant)
+  // 只返回有微信授权（avatarUri）的参与者
+  const participants = listParticipants(eventId)
+    .filter((p) => p.avatarUri && p.avatarUri.trim())
+    .map(mapParticipant)
   return {
     event: {
       id: event.id,

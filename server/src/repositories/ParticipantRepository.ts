@@ -8,13 +8,26 @@ const insertStmt = db.prepare(
    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 )
 
+const participantColumns = `
+  id,
+  event_id as eventId,
+  display_name as displayName,
+  light_color as lightColor,
+  blessing,
+  avatar_uri as avatarUri,
+  is_online as isOnline,
+  metadata_json as metadataJson,
+  created_at as createdAt
+`
+
 const listByEventStmt = db.prepare(
-  'SELECT * FROM participants WHERE event_id = ? ORDER BY created_at ASC'
+  `SELECT ${participantColumns}
+     FROM participants
+    WHERE event_id = ?
+    ORDER BY created_at ASC`
 )
 
-const updateOnlineStmt = db.prepare(
-  'UPDATE participants SET is_online = ? WHERE id = ?'
-)
+const updateOnlineStmt = db.prepare('UPDATE participants SET is_online = ? WHERE id = ?')
 
 const updateParticipantStmt = db.prepare(
   `UPDATE participants
@@ -22,7 +35,13 @@ const updateParticipantStmt = db.prepare(
    WHERE id = ?`
 )
 
-const selectParticipantStmt = db.prepare('SELECT * FROM participants WHERE id = ?')
+const selectParticipantStmt = db.prepare(
+  `SELECT ${participantColumns} FROM participants WHERE id = ?`
+)
+
+const findByAvatarUriStmt = db.prepare(
+  `SELECT ${participantColumns} FROM participants WHERE event_id = ? AND avatar_uri = ? LIMIT 1`
+)
 
 export interface CreateParticipantInput {
   eventId: string
@@ -79,4 +98,11 @@ export function updateParticipant(
 export function setOnline(id: string, isOnline: boolean): ParticipantRecord {
   updateOnlineStmt.run(isOnline ? 1 : 0, id)
   return selectParticipant(id)
+}
+
+export function findByAvatarUri(eventId: string, avatarUri: string): ParticipantRecord | null {
+  const participant = findByAvatarUriStmt.get(eventId, avatarUri) as
+    | ParticipantRecord
+    | undefined
+  return participant || null
 }

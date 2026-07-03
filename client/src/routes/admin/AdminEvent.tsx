@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import QRCode from 'react-qr-code'
 import { motion } from 'framer-motion'
 import { useEventSocket } from '../../hooks/useEventSocket.ts'
 import { api } from '../../utils/api.ts'
+import { SessionForm } from '../../components/SessionForm.tsx'
 import type {
   AudienceModuleType,
   EventState,
@@ -13,7 +14,12 @@ import type {
   FlowPrizeConfig,
   ParticipantState,
   PrizeGridSlot,
-  PrizeModuleType
+  PrizeGridSlotState,
+  PrizeModuleType,
+  DisplayConfig,
+  DisplayContentScale,
+  GameSession,
+  SessionRuntime
 } from '../../types.ts'
 import './admin-event.css'
 
@@ -76,7 +82,50 @@ function ensureSequenceLength(sequence: PrizeGridSlot[], length: number, prefix:
   return next
 }
 
+function normalizeGridSlotsForForm(
+  slots: PrizeGridSlot[] | undefined,
+  targetLength = 9,
+  label = '礼物'
+): PrizeGridSlot[] {
+  const base = (slots ?? []).map((slot, index) => ({
+    id: slot.id || generateId(`grid${index + 1}`),
+    title: slot.title || `${label} ${index + 1}`,
+    subtitle: slot.subtitle ?? '',
+    weight: slot.weight ?? 1
+  }))
+  const next = [...base]
+  while (next.length < targetLength) {
+    const index = next.length + 1
+    next.push({
+      id: generateId(`grid${index}`),
+      title: `${label} ${index}`,
+      subtitle: '',
+      weight: 1
+    })
+  }
+  return next
+}
+
 type ModalType = 'interaction' | 'music' | 'media'
+
+const DISPLAY_RATIO_PRESETS = ['16:9', '21:9', '4:3', '3:1'] as const
+const CONTENT_SCALE_OPTIONS: DisplayContentScale[] = ['compact', 'standard', 'roomy']
+const CONTENT_SCALE_LABELS: Record<DisplayContentScale, string> = {
+  compact: '紧凑',
+  standard: '标准',
+  roomy: '宽松'
+}
+
+interface DisplayFormState {
+  presetRatio: string
+  customRatio: string
+  contentScale: DisplayContentScale
+  hideHeader: boolean
+  hideParticipants: boolean
+  hideFooter: boolean
+  hideQr: boolean
+  fullscreenTiling: boolean
+}
 
 interface FlowFormState {
   name: string
@@ -109,7 +158,25 @@ interface FlowFormState {
     audioUrl: string
     backgroundColor: string
     description: string
+    fullScreen: boolean
   }
+}
+
+function sanitizeAspectRatio(input: string | undefined, fallback = '16:9'): string | null {
+  if (!input) {
+    return fallback
+  }
+  const trimmed = input.trim()
+  const ratioMatch = trimmed.match(/^([0-9]+(?:\.[0-9]+)?)\s*:\s*([0-9]+(?:\.[0-9]+)?)$/)
+  if (!ratioMatch) {
+    return null
+  }
+  const width = Number.parseFloat(ratioMatch[1])
+  const height = Number.parseFloat(ratioMatch[2])
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null
+  }
+  return `${width}:${height}`
 }
 
 function createInitialFlowForm(): FlowFormState {
@@ -143,7 +210,8 @@ function createInitialFlowForm(): FlowFormState {
       videoUrl: '',
       audioUrl: '',
       backgroundColor: '#000000',
-      description: ''
+      description: '',
+      fullScreen: false
     }
   }
 }
@@ -210,18 +278,34 @@ function ParticipantsPanel({ state, participants }: { state?: EventState; partic
 
 export function AdminEvent() {
   const { eventId } = useParams<{ eventId: string }>()
-  const { connected, connecting, error, state, emit, socket } = useEventSocket({
+  const { connected, connecting, error, state, socket } = useEventSocket({
     eventId,
     role: 'admin'
   })
   const [toast, setToast] = useState<{ message: string; type?: string } | null>(null)
   const [now, setNow] = useState(Date.now())
   const [localFlows, setLocalFlows] = useState<FlowStep[]>([])
+  const [localSessions, setLocalSessions] = useState<GameSession[]>([])
   const [flowError, setFlowError] = useState<string | null>(null)
   const [isSavingFlow, setIsSavingFlow] = useState(false)
   const [flowForm, setFlowForm] = useState<FlowFormState>(createInitialFlowForm())
+  const [editingFlowIndex, setEditingFlowIndex] = useState<number | null>(null)
   const [isModalOpen, setModalOpen] = useState(false)
   const [modalType, setModalType] = useState<ModalType>('interaction')
+  const [isSessionFormOpen, setSessionFormOpen] = useState(false)
+  const [editingSession, setEditingSession] = useState<GameSession | undefined>(undefined)
+  const [displayForm, setDisplayForm] = useState<DisplayFormState>({
+    presetRatio: DISPLAY_RATIO_PRESETS[0],
+    customRatio: '',
+    contentScale: 'standard',
+    hideHeader: false,
+    hideParticipants: false,
+    hideFooter: false,
+    hideQr: false,
+    fullscreenTiling: false
+  })
+  const [displayError, setDisplayError] = useState<string | null>(null)
+  const [isSavingDisplay, setIsSavingDisplay] = useState(false)
 
   const shareLinks = useMemo(() => {
     if (!eventId) return null
@@ -238,8 +322,37 @@ export function AdminEvent() {
   }, [])
 
   useEffect(() => {
+    const display = (state?.event.config.display as DisplayConfig | undefined) ?? {}
+    const rawAspect = typeof display.aspectRatio === 'string' ? display.aspectRatio.trim() : ''
+    const sanitizedAspect = sanitizeAspectRatio(rawAspect || undefined) ?? DISPLAY_RATIO_PRESETS[0]
+    const presetRatio = DISPLAY_RATIO_PRESETS.includes(
+      sanitizedAspect as (typeof DISPLAY_RATIO_PRESETS)[number]
+    )
+      ? sanitizedAspect
+      : 'custom'
+    const contentScale = display.contentScale && CONTENT_SCALE_OPTIONS.includes(display.contentScale)
+      ? display.contentScale
+      : 'standard'
+    setDisplayForm({
+      presetRatio,
+      customRatio: presetRatio === 'custom' ? rawAspect || sanitizedAspect : '',
+      contentScale,
+      hideHeader: display.hiddenSections?.header ?? false,
+      hideParticipants: display.hiddenSections?.participants ?? false,
+      hideFooter: display.hiddenSections?.footer ?? false,
+      hideQr: display.hiddenSections?.qr ?? false,
+      fullscreenTiling: display.fullscreenTiling ?? false
+    })
+    setDisplayError(null)
+    setIsSavingDisplay(false)
+  }, [state?.event.config.display])
+
+  useEffect(() => {
     if (state && 'flows' in state.event.config) {
       setLocalFlows(state.event.config.flows ?? [])
+    }
+    if (state && 'sessions' in state.event.config) {
+      setLocalSessions((state.event.config as any).sessions ?? [])
     }
   }, [state])
 
@@ -275,8 +388,13 @@ export function AdminEvent() {
 
   const moduleData = (state?.moduleData ?? {}) as Record<string, unknown> & {
     flow?: FlowRuntime
+    session?: SessionRuntime
     currentStep?: { id: string; type: FlowStep['type']; name: string }
     showQr?: boolean
+    prizeBoard?: { slots: PrizeGridSlotState[] }
+    slots?: PrizeGridSlotState[]
+    selectableSlotIds?: string[]
+    selectedSlotId?: string
   }
   const countdownEndsAt = moduleData.countdownEndsAt as number | undefined
   const countdownSeconds = countdownEndsAt
@@ -287,10 +405,10 @@ export function AdminEvent() {
     | undefined
   const activeFlow = moduleData.flow
   const currentStep = moduleData.currentStep
-  const currentStepId = currentStep?.id
+  // const currentStepId = currentStep?.id
   const flows = localFlows
   const showQr = moduleData.showQr === true
-  const hasBlockingFlow = Boolean(activeFlow && activeFlow.status !== 'completed')
+  // const hasBlockingFlow = Boolean(activeFlow && activeFlow.status !== 'completed')
   const onlineParticipants = useMemo(
     () => (state?.participants ?? []).filter((participant) => participant.isOnline !== false),
     [state?.participants]
@@ -306,6 +424,108 @@ export function AdminEvent() {
     'prize-reveal'
   ])
   const isInteractiveStage = state?.stage ? interactiveStages.has(state.stage) : false
+  const defaultGridSlots = useMemo(() => {
+    const configSlots = normalizeGridSlotsForForm(state?.event.config.prize?.gridSlots, 9)
+    return configSlots.map((slot, index) => ({
+      ...slot,
+      position: index + 1,
+      revealed: false
+    })) as PrizeGridSlotState[]
+  }, [state?.event.config])
+
+  const prizeBoardSlots = useMemo(() => {
+    const boardSlots = moduleData.prizeBoard?.slots as PrizeGridSlotState[] | undefined
+    const activeSession = moduleData.session as any
+    const activeModuleId = activeSession?.activeModuleId
+
+    // 优先级1: runtime prizeBoard (实时状态) - 但必须确认是当前 session 的模块
+    if (boardSlots && boardSlots.length && activeSession && activeModuleId) {
+      // 检查 activeModuleId 是否属于当前 session
+      const currentSession = localSessions.find((s: any) => s.id === activeSession.id)
+      const belongsToSession = currentSession?.modules.some((m: any) => m.id === activeModuleId)
+
+      if (belongsToSession) {
+        return boardSlots
+          .map((slot, index) => ({
+            ...slot,
+            position: slot.position ?? index + 1
+          }))
+          .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+          .slice(0, 9)
+      }
+    }
+
+    // 优先级2: session 的 prizeGrid 数据 (已保存的状态) - 仅用于恢复未运行的状态
+    // 如果当前没有活动模块，才使用保存的数据
+    if (activeSession && activeSession.data?.prizeGrid?.slots && !activeModuleId) {
+      return activeSession.data.prizeGrid.slots
+        .map((slot: any, index: number) => ({
+          ...slot,
+          position: slot.position ?? index + 1
+        }))
+        .sort((a: any, b: any) => a.position - b.position || a.id.localeCompare(b.id))
+        .slice(0, 9)
+    }
+
+    // 优先级3: session 的活动模块配置（从 session.modules 中查找 prize-grid 模块的配置）
+    if (activeSession) {
+      // 从 localSessions 中找到当前 session
+      const currentSession = localSessions.find((s: any) => s.id === activeSession.id)
+      if (currentSession) {
+        // 如果有活动模块，找到对应的模块
+        let prizeGridModule
+        if (activeModuleId) {
+          prizeGridModule = currentSession.modules.find((m: any) => m.id === activeModuleId && m.type === 'prize-grid')
+        }
+        // 如果没有活动模块，找第一个 prize-grid 模块
+        if (!prizeGridModule) {
+          prizeGridModule = currentSession.modules.find((m: any) => m.type === 'prize-grid')
+        }
+
+        if (prizeGridModule && prizeGridModule.type === 'prize-grid') {
+          const gridSlots = (prizeGridModule.config as any)?.gridSlots
+          if (gridSlots && Array.isArray(gridSlots)) {
+            return gridSlots
+              .map((slot: any, index: number) => ({
+                ...slot,
+                position: index + 1,
+                revealed: false
+              }))
+              .sort((a: any, b: any) => a.position - b.position || a.id.localeCompare(b.id))
+              .slice(0, 9)
+          }
+        }
+      }
+    }
+
+    // 优先级4: 如果有 active flow 且是九宫格模式，使用 flow 的配置
+    if (activeFlow && activeFlow.prizeModule === 'grid' && activeFlow.prizeConfig?.gridSlots) {
+      return activeFlow.prizeConfig.gridSlots
+        .map((slot, index) => ({
+          ...slot,
+          position: index + 1,
+          revealed: false
+        }))
+        .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+        .slice(0, 9)
+    }
+
+    // 优先级5: 全局配置 (兜底)
+    return defaultGridSlots
+      .map((slot, index) => ({
+        ...slot,
+        position: slot.position ?? index + 1
+      }))
+      .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
+      .slice(0, 9)
+  }, [defaultGridSlots, moduleData.prizeBoard, moduleData.session, activeFlow, localSessions])
+
+  const prizeCoveredCount = useMemo(() => {
+    return prizeBoardSlots.filter((slot: any) => !slot.revealed).length
+  }, [prizeBoardSlots])
+
+  const prizeSelectableIds = moduleData.selectableSlotIds as string[] | undefined
+  const prizeSelectableSet = useMemo(() => new Set(prizeSelectableIds ?? []), [prizeSelectableIds])
   const activeFlowLabel = useMemo(() => {
     if (!activeFlow) return ''
     const audienceLabel = AUDIENCE_OPTIONS.find((opt) => opt.value === activeFlow.audienceModule)?.label ?? activeFlow.audienceModule
@@ -315,6 +535,8 @@ export function AdminEvent() {
 
   const stageLabel = useMemo(() => {
     switch (state?.stage) {
+      case 'lightboard-joining':
+        return '灯牌抽奖 - 扫码加入中'
       case 'lightboard-running':
         return '灯牌抽奖进行中'
       case 'lightboard-winner':
@@ -338,21 +560,11 @@ export function AdminEvent() {
     }
   }, [state?.stage])
 
-  const disableLightboardStart = state?.stage === 'lightboard-running'
-  const disableRaceStart =
-    state?.stage === 'race-running' || state?.stage === 'race-countdown'
-  const disablePrizeStart = state?.stage === 'prize-selection'
-
-  const handleOpenModal = (type: ModalType = 'interaction') => {
-    setModalType(type)
-    setFlowForm(createInitialFlowForm())
-    setFlowError(null)
-    setModalOpen(true)
-  }
-
   const handleCloseModal = () => {
     setModalOpen(false)
     setFlowError(null)
+    setEditingFlowIndex(null)
+    setFlowForm(createInitialFlowForm())
   }
 
   const handleCreateFlow = async (event: FormEvent) => {
@@ -362,6 +574,7 @@ export function AdminEvent() {
     setIsSavingFlow(true)
     try {
       const rounds = Math.min(9, Math.max(1, flowForm.rounds))
+      const editingStep = editingFlowIndex !== null ? flows[editingFlowIndex] : undefined
       let newStep: FlowStep
 
       if (modalType === 'interaction') {
@@ -397,11 +610,11 @@ export function AdminEvent() {
         let prize: FlowPrizeConfig
         switch (flowForm.prizeModule) {
           case 'grid': {
-            const gridSlots = flowForm.gridSlots.map((slot, index) => ({
-              id: generateId(`grid${index + 1}`),
+            const gridSlots = flowForm.gridSlots.slice(0, 9).map((slot, index) => ({
+              id: slot.id || generateId(`grid${index + 1}`),
               title: slot.title.trim() || `礼物 ${index + 1}`,
               subtitle: slot.subtitle?.trim() || '',
-              weight: 1
+              weight: slot.weight ?? 1
             }))
             if (gridSlots.length < rounds) {
               throw new Error('九宫格奖品数量需不少于玩法轮次')
@@ -422,10 +635,10 @@ export function AdminEvent() {
               '指定礼物'
             )
             const sequence = sequenceBase.slice(0, rounds).map((slot, index) => ({
-              id: generateId(`fixed${index + 1}`),
+              id: slot.id || generateId(`fixed${index + 1}`),
               title: slot.title.trim() || `指定礼物 ${index + 1}`,
               subtitle: slot.subtitle?.trim() || '',
-              weight: 1
+              weight: slot.weight ?? 1
             }))
             prize = {
               module: 'fixed',
@@ -438,10 +651,10 @@ export function AdminEvent() {
           case 'random': {
             const pool = flowForm.randomPool
               .map((slot, index) => ({
-                id: generateId(`pool${index + 1}`),
+                id: slot.id || generateId(`pool${index + 1}`),
                 title: slot.title.trim() || `候选礼物 ${index + 1}`,
                 subtitle: slot.subtitle?.trim() || '',
-                weight: 1
+                weight: slot.weight ?? 1
               }))
               .filter((slot) => slot.title.trim().length > 0)
             if (pool.length < rounds) {
@@ -459,8 +672,9 @@ export function AdminEvent() {
             throw new Error('不支持的奖品玩法')
         }
 
+        const existingId = editingStep?.type === 'interaction' ? editingStep.id : undefined
         newStep = {
-          id: generateId('flow'),
+          id: existingId ?? generateId('flow'),
           type: 'interaction',
           name:
             flowForm.name ||
@@ -477,7 +691,7 @@ export function AdminEvent() {
           throw new Error('请填写音乐音频链接')
         }
         newStep = {
-          id: generateId('music'),
+          id: editingStep?.type === 'music' ? editingStep.id : generateId('music'),
           type: 'music',
           name: flowForm.name || '播放音乐',
           music: {
@@ -489,7 +703,7 @@ export function AdminEvent() {
           }
         }
       } else {
-        const { mode, imageUrl, videoUrl, audioUrl, backgroundColor, description } =
+        const { mode, imageUrl, videoUrl, audioUrl, backgroundColor, description, fullScreen } =
           flowForm.media
         if (mode === 'image' && !imageUrl.trim()) {
           throw new Error('请填写图片链接')
@@ -498,7 +712,7 @@ export function AdminEvent() {
           throw new Error('请填写视频链接')
         }
         newStep = {
-          id: generateId('media'),
+          id: editingStep?.type === 'media' ? editingStep.id : generateId('media'),
           type: 'media',
           name: flowForm.name || (mode === 'video' ? '播放视频' : '播放图片'),
           media: {
@@ -507,12 +721,15 @@ export function AdminEvent() {
             videoUrl: videoUrl.trim() || undefined,
             audioUrl: audioUrl.trim() || undefined,
             backgroundColor: backgroundColor.trim() || undefined,
-            description: description.trim() || undefined
+            description: description.trim() || undefined,
+            fullScreen: fullScreen || undefined
           }
         }
       }
 
-      const nextFlows = [...flows, newStep]
+      const nextFlows = editingFlowIndex !== null
+        ? flows.map((existing, index) => (index === editingFlowIndex ? newStep : existing))
+        : [...flows, newStep]
       await api.updateEvent(eventId, { config: { flows: nextFlows } })
       setLocalFlows(nextFlows)
       const latestState = await api.fetchEventState(eventId)
@@ -521,6 +738,7 @@ export function AdminEvent() {
       }).event.config
       setLocalFlows(latestConfig.flows ?? [])
       setFlowForm(createInitialFlowForm())
+      setEditingFlowIndex(null)
       handleCloseModal()
     } catch (err) {
       setFlowError(err instanceof Error ? err.message : '玩法保存失败')
@@ -529,7 +747,132 @@ export function AdminEvent() {
     }
   }
 
-  const handleStartFlow = (step: FlowStep) => {
+  // @ts-expect-error - Keeping for backwards compatibility
+  const _handleEditFlow = (flow: FlowStep, index: number) => {
+    const baseForm = createInitialFlowForm()
+    setEditingFlowIndex(index)
+    setFlowError(null)
+
+    if (flow.type === 'interaction') {
+      setModalType('interaction')
+      const audience = flow.interaction.audience
+      const prize = flow.interaction.prize
+      const lightboardConfig = audience.module === 'lightboard' ? audience.config ?? {} : {}
+      const raceConfig = audience.module === 'race' ? audience.config ?? {} : {}
+
+      const gridSlots = prize.module === 'grid'
+        ? normalizeGridSlotsForForm(prize.config.gridSlots)
+        : baseForm.gridSlots
+      const fixedSequence = prize.module === 'fixed'
+        ? ensureSequenceLength(
+            prize.config.sequence.map((slot, idx) => ({
+              id: slot.id || generateId(`fixed${idx + 1}`),
+              title: slot.title || `指定礼物 ${idx + 1}`,
+              subtitle: slot.subtitle ?? '',
+              weight: slot.weight ?? 1
+            })),
+            flow.interaction.rounds,
+            'fixed',
+            '指定礼物'
+          )
+        : baseForm.fixedSequence
+      const randomPool = prize.module === 'random'
+        ? prize.config.pool.map((slot, idx) => ({
+            id: slot.id || generateId(`pool${idx + 1}`),
+            title: slot.title || `候选礼物 ${idx + 1}`,
+            subtitle: slot.subtitle ?? '',
+            weight: slot.weight ?? 1
+          }))
+        : baseForm.randomPool
+
+      setFlowForm({
+        ...baseForm,
+        name: flow.name,
+        rounds: flow.interaction.rounds,
+        audienceModule: audience.module,
+        lightboard: {
+          paletteInput: (lightboardConfig.shimmerPalette ?? baseForm.lightboard.paletteInput.split(',')).join(','),
+          blessingTemplate: lightboardConfig.blessingTemplate ?? baseForm.lightboard.blessingTemplate,
+          countdownSeconds: lightboardConfig.countdownSeconds ?? baseForm.lightboard.countdownSeconds,
+          shimmerDurationMs: lightboardConfig.shimmerDurationMs ?? baseForm.lightboard.shimmerDurationMs
+        },
+        race: {
+          targetShakes: raceConfig.targetShakes ?? baseForm.race.targetShakes,
+          countdownSeconds: raceConfig.countdownSeconds ?? baseForm.race.countdownSeconds,
+          maxDurationSeconds: raceConfig.maxDurationSeconds ?? baseForm.race.maxDurationSeconds
+        },
+        prizeModule: prize.module,
+        gridSlots,
+        fixedSequence,
+        randomPool,
+        music: baseForm.music,
+        media: baseForm.media
+      })
+    } else if (flow.type === 'music') {
+      setModalType('music')
+      setFlowForm({
+        ...baseForm,
+        name: flow.name,
+        music: {
+          audioUrl: flow.music.audioUrl,
+          loop: Boolean(flow.music.loop),
+          durationSeconds: flow.music.durationSeconds
+        }
+      })
+    } else {
+      setModalType('media')
+      setFlowForm({
+        ...baseForm,
+        name: flow.name,
+        media: {
+          mode: flow.media.mode,
+          imageUrl: flow.media.imageUrl ?? '',
+          videoUrl: flow.media.videoUrl ?? '',
+          audioUrl: flow.media.audioUrl ?? '',
+          backgroundColor: flow.media.backgroundColor ?? '#000000',
+          description: flow.media.description ?? '',
+          fullScreen: Boolean(flow.media.fullScreen)
+        }
+      })
+    }
+
+    setModalOpen(true)
+  }
+
+  // @ts-expect-error - Keeping for backwards compatibility
+  const _handleDeleteFlow = (flow: FlowStep, index: number) => {
+    if (!eventId) return
+    if (!window.confirm(`确定要删除「${flow.name || '未命名环节'}」吗？`)) {
+      return
+    }
+    if (editingFlowIndex === index) {
+      handleCloseModal()
+    }
+    const next = flows.filter((_, idx) => idx !== index)
+    setLocalFlows(next)
+    api
+      .updateEvent(eventId, { config: { flows: next } })
+      .then(() => {
+        setToast({ message: '已删除玩法环节', type: 'success' })
+        window.setTimeout(() => setToast(null), 2000)
+      })
+      .catch((error) => {
+        console.error('删除玩法失败', error)
+        setToast({ message: '删除玩法失败', type: 'error' })
+        api
+          .fetchEventState(eventId)
+          .then((payload) => {
+            const latestFlows = (payload.state as { event: { config: { flows?: FlowStep[] } } }).event.config.flows ?? []
+            setLocalFlows(latestFlows)
+          })
+          .catch((refetchError) => {
+            console.error('刷新玩法失败', refetchError)
+          })
+      })
+  }
+
+  // @ts-expect-error - Keeping for backwards compatibility
+  const _handleStartFlow = (step: FlowStep) => {
     if (!socket) return
     socket.emit('flow:start', { flowId: step.id }, (response?: { ok?: boolean; error?: string }) => {
       if (response?.error) {
@@ -538,7 +881,8 @@ export function AdminEvent() {
     })
   }
 
-  const handleMoveFlow = (index: number, direction: -1 | 1) => {
+  // @ts-expect-error - Keeping for backwards compatibility
+  const _handleMoveFlow = (index: number, direction: -1 | 1) => {
     if (!eventId) return
     setLocalFlows((prev) => {
       const targetIndex = index + direction
@@ -572,6 +916,285 @@ export function AdminEvent() {
     })
   }
 
+  const handleTogglePrizeSlot = useCallback(
+    (slotId: string, revealed: boolean) => {
+      if (!socket) return
+      socket.emit(
+        'prize:grid:board:update',
+        { action: revealed ? 'cover' : 'reveal', slotId },
+        (response?: { ok?: boolean; error?: string }) => {
+          if (response?.error) {
+            setToast({ message: response.error, type: 'error' })
+          }
+        }
+      )
+    },
+    [socket]
+  )
+
+  const handleResetPrizeBoard = useCallback(() => {
+    if (!socket) return
+    socket.emit('prize:grid:board:update', { action: 'reset' }, (response?: { ok?: boolean; error?: string }) => {
+      if (response?.error) {
+        setToast({ message: response.error, type: 'error' })
+      }
+    })
+  }, [socket])
+
+  const handleStartSession = useCallback((sessionId: string) => {
+    if (!socket) return
+    socket.emit('session:start', { sessionId }, (response?: { ok?: boolean; error?: string }) => {
+      if (response?.error) {
+        setToast({ message: response.error, type: 'error' })
+      }
+    })
+  }, [socket])
+
+  const handleStopSession = useCallback(() => {
+    if (!socket) return
+    socket.emit('session:stop', {}, (response?: { ok?: boolean; error?: string }) => {
+      if (response?.error) {
+        setToast({ message: response.error, type: 'error' })
+      }
+    })
+  }, [socket])
+
+  const handleStartModule = useCallback((moduleId: string) => {
+    if (!socket) return
+    socket.emit('module:start', { moduleId }, (response?: { ok?: boolean; error?: string }) => {
+      if (response?.error) {
+        setToast({ message: response.error, type: 'error' })
+      }
+    })
+  }, [socket])
+
+  const handleClearAllData = useCallback(async () => {
+    if (!eventId) return
+
+    const confirmed = window.confirm(
+      '⚠️ 危险操作！\n\n这将删除所有数据：\n- 所有 Sessions 及其配置\n- 所有游戏进度和状态\n- 所有抽奖记录\n\n此操作不可恢复！确定要继续吗？'
+    )
+    if (!confirmed) return
+
+    const doubleConfirmed = window.prompt('请输入 "DELETE" 确认删除全部数据：')
+    if (doubleConfirmed !== 'DELETE') {
+      setToast({ message: '已取消操作', type: 'info' })
+      return
+    }
+
+    try {
+      const apiBase = import.meta.env.VITE_API_BASE || ''
+      const response = await fetch(`${apiBase}/api/events/${eventId}/clear-all-data`, {
+        method: 'POST'
+      })
+
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.error || '清空数据失败')
+      }
+
+      setToast({ message: '✅ 所有数据已清空，页面将刷新...', type: 'success' })
+      setTimeout(() => {
+        window.location.reload()
+      }, 1500)
+    } catch (error) {
+      setToast({
+        message: error instanceof Error ? error.message : '清空数据失败',
+        type: 'error'
+      })
+    }
+  }, [eventId])
+
+  const handleStopModule = useCallback(() => {
+    if (!socket) return
+    socket.emit('module:stop', {}, (response?: { ok?: boolean; error?: string }) => {
+      if (response?.error) {
+        setToast({ message: response.error, type: 'error' })
+      }
+    })
+  }, [socket])
+
+  const handleRatioPresetChange = (value: string) => {
+    setDisplayForm((prev) => ({
+      ...prev,
+      presetRatio: value,
+      customRatio: value === 'custom' ? prev.customRatio : ''
+    }))
+    setDisplayError(null)
+  }
+
+  const handleCustomRatioChange = (value: string) => {
+    setDisplayForm((prev) => ({
+      ...prev,
+      customRatio: value
+    }))
+  }
+
+  const handleContentScaleChange = (value: DisplayContentScale) => {
+    setDisplayForm((prev) => ({
+      ...prev,
+      contentScale: value
+    }))
+  }
+
+  const handleDisplayToggle = (key: keyof Pick<DisplayFormState, 'hideHeader' | 'hideParticipants' | 'hideFooter' | 'hideQr'>, checked: boolean) => {
+    setDisplayForm((prev) => ({
+      ...prev,
+      [key]: checked
+    }))
+  }
+
+  const handleOpenSessionForm = () => {
+    setEditingSession(undefined)
+    setSessionFormOpen(true)
+  }
+
+  const handleEditSession = (session: GameSession) => {
+    setEditingSession(session)
+    setSessionFormOpen(true)
+  }
+
+  const handleDeleteSession = async (sessionId: string) => {
+    if (!eventId) return
+    if (!window.confirm('确定删除此环节？所有模块和数据都将被删除。')) {
+      return
+    }
+
+    try {
+      const response = await fetch(`/api/events/${eventId}/sessions/${sessionId}`, {
+        method: 'DELETE'
+      })
+      if (!response.ok) {
+        throw new Error('删除失败')
+      }
+      // 重新加载 sessions
+      const updatedEvent = await api.fetchEventState(eventId)
+      setLocalSessions((updatedEvent.state as any).event.config.sessions ?? [])
+      setToast({ message: '环节已删除', type: 'success' })
+      setTimeout(() => setToast(null), 2000)
+    } catch (error) {
+      console.error('删除环节失败', error)
+      setToast({ message: '删除环节失败', type: 'error' })
+      setTimeout(() => setToast(null), 2000)
+    }
+  }
+
+  const handleSaveSession = async (session: GameSession) => {
+    if (!eventId) return
+
+    try {
+      const isNew = !editingSession
+      const url = isNew
+        ? `/api/events/${eventId}/sessions`
+        : `/api/events/${eventId}/sessions/${session.id}`
+      const method = isNew ? 'POST' : 'PATCH'
+
+      const response = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(isNew ? { name: session.name } : { name: session.name })
+      })
+
+      if (!response.ok) {
+        throw new Error('保存失败')
+      }
+
+      const { session: savedSession } = await response.json()
+
+      // 如果是新建，保存模块
+      if (isNew) {
+        for (const module of session.modules) {
+          await fetch(`/api/events/${eventId}/sessions/${savedSession.id}/modules`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              type: module.type,
+              name: module.name,
+              enabled: module.enabled,
+              config: module.config
+            })
+          })
+        }
+      } else {
+        // 如果是编辑，更新模块（简化处理：先删除所有模块，再重新添加）
+        // 实际应用中应该做差异比较，这里为了简化
+        const currentSession = localSessions.find(s => s.id === session.id)
+        if (currentSession) {
+          // 删除旧模块
+          for (const oldModule of currentSession.modules) {
+            await fetch(`/api/events/${eventId}/sessions/${session.id}/modules/${oldModule.id}`, {
+              method: 'DELETE'
+            })
+          }
+          // 添加新模块
+          for (const module of session.modules) {
+            await fetch(`/api/events/${eventId}/sessions/${session.id}/modules`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                type: module.type,
+                name: module.name,
+                enabled: module.enabled,
+                config: module.config
+              })
+            })
+          }
+        }
+      }
+
+      // 重新加载 sessions
+      const updatedEvent = await api.fetchEventState(eventId)
+      setLocalSessions((updatedEvent.state as any).event.config.sessions ?? [])
+      setSessionFormOpen(false)
+      setEditingSession(undefined)
+      setToast({ message: isNew ? '环节创建成功' : '环节更新成功', type: 'success' })
+      setTimeout(() => setToast(null), 2000)
+    } catch (error) {
+      console.error('保存环节失败', error)
+      throw error
+    }
+  }
+
+  const handleSaveDisplay = () => {
+    if (!eventId) return
+    const ratioInput = displayForm.presetRatio === 'custom' ? displayForm.customRatio : displayForm.presetRatio
+    const sanitized = sanitizeAspectRatio(ratioInput || undefined)
+    if (!sanitized) {
+      setDisplayError('请输入合法的比例（例如 16:9）')
+      return
+    }
+    const payloadDisplay: DisplayConfig = {
+      aspectRatio: sanitized,
+      contentScale: displayForm.contentScale,
+      hiddenSections: {
+        header: displayForm.hideHeader,
+        participants: displayForm.hideParticipants,
+        footer: displayForm.hideFooter,
+        qr: displayForm.hideQr
+      },
+      fullscreenTiling: displayForm.fullscreenTiling
+    }
+    setDisplayError(null)
+    setIsSavingDisplay(true)
+    api
+      .updateEvent(eventId, { config: { display: payloadDisplay } })
+      .then(() => api.fetchEventState(eventId))
+      .then((payload) => {
+        const latestDisplay = (payload.state as { event: { config: { display?: DisplayConfig } } }).event.config.display
+        if (latestDisplay) {
+          // state update will sync via useEffect
+        }
+        setIsSavingDisplay(false)
+        setToast({ message: '已更新大屏布局', type: 'success' })
+        window.setTimeout(() => setToast(null), 2000)
+      })
+      .catch((error) => {
+        console.error('更新大屏布局失败', error)
+        setIsSavingDisplay(false)
+        setToast({ message: '更新大屏布局失败', type: 'error' })
+      })
+  }
+
   return (
     <div className="admin-event">
       <aside className="sidebar">
@@ -599,9 +1222,110 @@ export function AdminEvent() {
       </aside>
 
       <main className="workspace">
+        <section className="panel display-panel">
+          <header>
+            <h2>大屏布局</h2>
+            <p>设置舞台比例与可见区域</p>
+          </header>
+          <div className="display-form">
+            <div className="display-row">
+              <span className="display-label">屏幕比例</span>
+              <div className="display-ratio">
+                <select
+                  value={displayForm.presetRatio}
+                  onChange={(event) => handleRatioPresetChange(event.target.value)}
+                >
+                  {DISPLAY_RATIO_PRESETS.map((ratio) => (
+                    <option key={ratio} value={ratio}>
+                      {ratio}
+                    </option>
+                  ))}
+                  <option value="custom">自定义</option>
+                </select>
+                {displayForm.presetRatio === 'custom' ? (
+                  <input
+                    value={displayForm.customRatio}
+                    placeholder="例如 3:1"
+                    onChange={(event) => handleCustomRatioChange(event.target.value)}
+                  />
+                ) : null}
+              </div>
+            </div>
+            <div className="display-row">
+              <span className="display-label">内容密度</span>
+              <div className="display-scale-options">
+                {CONTENT_SCALE_OPTIONS.map((option) => (
+                  <button
+                    key={option}
+                    type="button"
+                    className={displayForm.contentScale === option ? 'active' : ''}
+                    onClick={() => handleContentScaleChange(option)}
+                  >
+                    {CONTENT_SCALE_LABELS[option]}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="display-row display-toggle-list">
+              <span className="display-label">隐藏元素</span>
+              <div className="display-toggles">
+                <label className="form-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={displayForm.hideHeader}
+                    onChange={(event) => handleDisplayToggle('hideHeader', event.target.checked)}
+                  />
+                  头部标题
+                </label>
+                <label className="form-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={displayForm.hideParticipants}
+                    onChange={(event) => handleDisplayToggle('hideParticipants', event.target.checked)}
+                  />
+                  宾客列表
+                </label>
+                <label className="form-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={displayForm.hideFooter}
+                    onChange={(event) => handleDisplayToggle('hideFooter', event.target.checked)}
+                  />
+                  底部标识
+                </label>
+                <label className="form-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={displayForm.hideQr}
+                    onChange={(event) => handleDisplayToggle('hideQr', event.target.checked)}
+                  />
+                  右下角二维码
+                </label>
+              </div>
+            </div>
+            <div className="display-row">
+              <span className="display-label">平铺布局</span>
+              <label className="form-checkbox" style={{ marginLeft: '1rem' }}>
+                <input
+                  type="checkbox"
+                  checked={displayForm.fullscreenTiling}
+                  onChange={(event) => setDisplayForm({ ...displayForm, fullscreenTiling: event.target.checked })}
+                />
+                启用全屏平铺（忽略比例，完全填充浏览器窗口）
+              </label>
+            </div>
+            {displayError ? <p className="form-error">{displayError}</p> : null}
+            <div className="display-actions">
+              <button type="button" onClick={handleSaveDisplay} disabled={isSavingDisplay}>
+                {isSavingDisplay ? '保存中…' : '保存布局'}
+              </button>
+            </div>
+          </div>
+        </section>
+
         <section className="panel">
           <header>
-            <h2>互动环节控制</h2>
+            <h2>系统状态</h2>
             <div className="panel-head-actions">
               <span>
                 当前进度：{stageLabel}
@@ -615,6 +1339,12 @@ export function AdminEvent() {
                 ) : null}
                 {!activeFlow && currentStep ? (
                   <em className="flow-indicator"> · 当前环节：{currentStep.name}</em>
+                ) : null}
+                {moduleData.session ? (
+                  <em className="flow-indicator">
+                    · Session: {moduleData.session.name}
+                    {moduleData.session.activeModuleId ? ` (${moduleData.session.activeModuleType})` : ''}
+                  </em>
                 ) : null}
               </span>
               {isInteractiveStage ? (
@@ -630,68 +1360,6 @@ export function AdminEvent() {
               ) : null}
             </div>
           </header>
-          <div className="module-controls">
-            <div className="module-card">
-              <h3>灯牌抽奖</h3>
-              <p>随机从当前在线宾客中选出一名幸运儿。</p>
-              <div className="actions">
-                <button
-                  disabled={!connected || disableLightboardStart}
-                  onClick={() =>
-                    connected &&
-                    !disableLightboardStart &&
-                    emit('module:trigger', { module: 'lightboard', action: 'start' })
-                  }
-                >
-                  开始抽奖
-                </button>
-                <button
-                  disabled={!connected}
-                  onClick={() => connected && emit('module:trigger', { module: 'lightboard', action: 'stop' })}
-                >
-                  结束
-                </button>
-              </div>
-            </div>
-            <div className="module-card">
-              <h3>摇一摇赛跑</h3>
-              <p>宾客通过摇晃手机参与赛跑，先冲线者胜。</p>
-              <div className="actions">
-                <button
-                  disabled={!connected || disableRaceStart}
-                  onClick={() =>
-                    connected &&
-                    !disableRaceStart &&
-                    emit('module:trigger', { module: 'race', action: 'start' })
-                  }
-                >
-                  开始赛跑
-                </button>
-                <button
-                  disabled={!connected}
-                  onClick={() => connected && emit('module:trigger', { module: 'race', action: 'stop' })}
-                >
-                  强制结束
-                </button>
-              </div>
-            </div>
-            <div className="module-card">
-              <h3>九宫格选礼</h3>
-              <p>中奖者从九宫格中选择一份礼品。</p>
-              <div className="actions">
-                <button
-                  disabled={!connected || disablePrizeStart}
-                  onClick={() =>
-                    connected &&
-                    !disablePrizeStart &&
-                    emit('module:trigger', { module: 'prize-grid', action: 'start' })
-                  }
-                >
-                  开启九宫格
-                </button>
-              </div>
-            </div>
-          </div>
           {lastWinner ? (
             <div className="last-winner">
               <span>最近赢家：</span>
@@ -704,7 +1372,7 @@ export function AdminEvent() {
           <div className="flow-modal-backdrop" role="dialog" aria-modal="true">
             <div className="flow-modal">
               <header className="flow-modal-header">
-                <h3>添加新环节</h3>
+                <h3>{editingFlowIndex !== null ? '编辑环节' : '添加新环节'}</h3>
                 <button type="button" onClick={handleCloseModal} className="flow-modal-close">
                   关闭
                 </button>
@@ -719,7 +1387,13 @@ export function AdminEvent() {
                     key={option.value}
                     type="button"
                     className={modalType === option.value ? 'active' : ''}
-                    onClick={() => setModalType(option.value as ModalType)}
+                    disabled={editingFlowIndex !== null && modalType !== option.value}
+                    onClick={() => {
+                      if (editingFlowIndex !== null && modalType !== option.value) {
+                        return
+                      }
+                      setModalType(option.value as ModalType)
+                    }}
                   >
                     {option.label}
                   </button>
@@ -1187,6 +1861,22 @@ export function AdminEvent() {
                         }
                       />
                     </label>
+                    <label className="form-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={flowForm.media.fullScreen}
+                        onChange={(event) =>
+                          setFlowForm((prev) => ({
+                            ...prev,
+                            media: {
+                              ...prev.media,
+                              fullScreen: event.target.checked
+                            }
+                          }))
+                        }
+                      />
+                      全屏展示模式（图片/视频铺满大屏）
+                    </label>
                     <div className="flow-form-grid">
                       <label>
                         背景颜色（可选）
@@ -1239,205 +1929,314 @@ export function AdminEvent() {
       )}
         <section className="panel flow-panel">
           <header>
-            <h2>玩法编排</h2>
+            <h2>环节管理 (Sessions)</h2>
             <div className="flow-header-actions">
-              <button
-                type="button"
-                className="flow-add"
-                onClick={() => handleOpenModal('interaction')}
-              >
-                + 添加环节
+              <button type="button" className="flow-add" onClick={handleOpenSessionForm}>
+                + 创建环节
               </button>
+              {localSessions.length > 0 && moduleData.session ? (
+                <button type="button" className="flow-stop" onClick={handleStopSession}>
+                  停止当前 Session
+                </button>
+              ) : null}
               {activeFlow ? (
                 <button type="button" className="flow-stop" onClick={handleStopFlow}>
-                  停止当前玩法
+                  停止当前 Flow
                 </button>
               ) : null}
             </div>
           </header>
           <div className="flow-content">
             <div className="flow-list">
-              {flows.length === 0 ? (
-                <p className="panel-empty">尚未创建玩法环节，点击“添加环节”开始配置。</p>
+              {localSessions.length === 0 ? (
+                <p className="panel-empty">尚未创建环节，点击"创建环节"开始配置。</p>
               ) : (
-                flows.map((flow, index) => {
-                  const moveUpDisabled = index === 0
-                  const moveDownDisabled = index === flows.length - 1
+                <>
+                  {localSessions.map((session) => {
+                    const isActive = moduleData.session?.id === session.id
+                    const runtime = isActive ? moduleData.session : null
 
-                  if (flow.type === 'interaction') {
-                    const interaction = flow.interaction
-                    const audienceLabel = AUDIENCE_OPTIONS.find((opt) => opt.value === interaction.audience.module)?.label ?? interaction.audience.module
-                    const prizeLabel = PRIZE_OPTIONS.find((opt) => opt.value === interaction.prize.module)?.label ?? interaction.prize.module
-                    const palette = interaction.audience.module === 'lightboard'
-                      ? (interaction.audience.config?.shimmerPalette ?? [])
-                      : undefined
-                    const blessingTemplate = interaction.audience.module === 'lightboard'
-                      ? interaction.audience.config?.blessingTemplate
-                      : undefined
-                    const raceConfig = interaction.audience.module === 'race' ? interaction.audience.config : undefined
-                    let prizeSummary = ''
-                    if (interaction.prize.module === 'grid') {
-                      prizeSummary = (interaction.prize.config.gridSlots ?? [])
-                        .slice(0, interaction.rounds)
-                        .map((slot) => slot.title)
-                        .join('，')
-                    } else if (interaction.prize.module === 'fixed') {
-                      prizeSummary = interaction.prize.config.sequence
-                        .slice(0, interaction.rounds)
-                        .map((slot) => slot.title)
-                        .join(' → ')
-                    } else {
-                      prizeSummary = interaction.prize.config.pool.map((slot) => slot.title).join('，')
-                    }
                     return (
-                      <div key={flow.id} className="flow-card">
+                      <div key={session.id} className="flow-card" style={{backgroundColor: isActive ? '#fef3c7' : undefined}}>
                         <div className="flow-card-header">
-                          <h3>{flow.name}</h3>
-                          <span>{interaction.rounds} 轮 · {audienceLabel} + {prizeLabel}</span>
+                          <h3>{session.name}</h3>
+                          <span>{session.modules.length} 个模块{isActive ? ' · 运行中' : ''}</span>
                         </div>
                         <ul>
-                          <li>选观众：{audienceLabel}</li>
-                          {palette && palette.length ? (
-                            <li>灯牌颜色：{palette.join('、')}</li>
-                          ) : null}
-                          {blessingTemplate ? <li>祝福语：{blessingTemplate}</li> : null}
-                          {raceConfig ? (
-                            <li>
-                              赛跑设置：{raceConfig?.targetShakes ?? '默认'} 次 · 倒计时 {raceConfig?.countdownSeconds ?? '默认'} 秒
-                            </li>
-                          ) : null}
-                          <li>选奖品：{prizeLabel}</li>
-                          <li>奖品预设：{prizeSummary || '未配置'}</li>
-                        </ul>
-                        <div className="flow-card-actions">
-                          <button
-                            type="button"
-                            className="flow-move"
-                            onClick={() => handleMoveFlow(index, -1)}
-                            disabled={moveUpDisabled}
-                          >
-                            ↑ 上移
-                          </button>
-                          <button
-                            type="button"
-                            className="flow-move"
-                            onClick={() => handleMoveFlow(index, 1)}
-                            disabled={moveDownDisabled}
-                          >
-                            ↓ 下移
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleStartFlow(flow)}
-                            disabled={
-                              !connected ||
-                              (activeFlow &&
-                                activeFlow.type === 'interaction' &&
-                                activeFlow.id !== flow.id &&
-                                activeFlow.status !== 'completed') ||
-                              currentStepId === flow.id
+                          <li>模块：{session.modules.map((m: any) => {
+                            const typeLabels: Record<string, string> = {
+                              lightboard: '灯牌抽奖',
+                              race: '摇一摇赛跑',
+                              'prize-grid': '九宫格选礼',
+                              music: '音乐',
+                              media: '媒体'
                             }
-                          >
-                            开始互动
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  }
-
-                  if (flow.type === 'music') {
-                    return (
-                      <div key={flow.id} className="flow-card">
-                        <div className="flow-card-header">
-                          <h3>{flow.name}</h3>
-                          <span>播放音乐</span>
-                        </div>
-                        <ul>
-                          <li>音频链接：{flow.music.audioUrl}</li>
-                          <li>循环播放：{flow.music.loop ? '是' : '否'}</li>
-                          {flow.music.durationSeconds ? (
-                            <li>预计时长：{flow.music.durationSeconds} 秒</li>
-                          ) : null}
+                            return typeLabels[m.type] || m.type
+                          }).join('、')}</li>
                         </ul>
                         <div className="flow-card-actions">
                           <button
                             type="button"
-                            className="flow-move"
-                            onClick={() => handleMoveFlow(index, -1)}
-                            disabled={moveUpDisabled}
+                            className="flow-edit"
+                            onClick={() => handleEditSession(session)}
+                            disabled={isActive}
                           >
-                            ↑ 上移
+                            编辑
                           </button>
                           <button
                             type="button"
-                            className="flow-move"
-                            onClick={() => handleMoveFlow(index, 1)}
-                            disabled={moveDownDisabled}
+                            className="flow-delete"
+                            onClick={() => handleDeleteSession(session.id)}
+                            disabled={isActive}
                           >
-                            ↓ 下移
+                            删除
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleStartFlow(flow)}
-                            disabled={!connected || hasBlockingFlow || currentStepId === flow.id}
-                          >
-                            开始播放
-                          </button>
+                          {!isActive ? (
+                            <button
+                              type="button"
+                              onClick={() => handleStartSession(session.id)}
+                              disabled={!connected || Boolean(moduleData.session)}
+                            >
+                              开始 Session
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="flow-stop"
+                              onClick={handleStopSession}
+                              disabled={!connected}
+                            >
+                              停止 Session
+                            </button>
+                          )}
                         </div>
+
+                        {isActive && session.modules.length > 0 ? (
+                          <div style={{marginTop: '1rem', padding: '1rem', backgroundColor: '#fff', borderRadius: '6px', border: '1px solid #e5e7eb'}}>
+                            <h4 style={{margin: '0 0 0.5rem 0'}}>模块控制</h4>
+                            {session.modules.map((module: any) => {
+                              const isModuleActive = runtime?.activeModuleId === module.id
+
+                              return (
+                                <div key={module.id} style={{marginBottom: '1rem', padding: '0.75rem', backgroundColor: isModuleActive ? '#dbeafe' : '#f9fafb', borderRadius: '4px'}}>
+                                  <div style={{display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem'}}>
+                                    <strong>{module.name}</strong>
+                                    <span style={{fontSize: '0.875rem', color: '#6b7280'}}>
+                                      {module.type}{isModuleActive ? ' · 运行中' : ''}
+                                    </span>
+                                  </div>
+
+                                  <div style={{display: 'flex', gap: '0.5rem'}}>
+                                    {!isModuleActive ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleStartModule(module.id)}
+                                        disabled={!connected || Boolean(runtime?.activeModuleId) || !module.enabled}
+                                      >
+                                        启动模块
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        className="flow-stop"
+                                        onClick={handleStopModule}
+                                        disabled={!connected}
+                                      >
+                                        停止模块
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {module.type === 'lightboard' && isModuleActive ? (
+                                    <div style={{marginTop: '1rem', padding: '1rem', border: '1px solid #e5e7eb', borderRadius: '8px'}}>
+                                      <h4 style={{margin: '0 0 0.75rem 0', fontSize: '0.9rem'}}>灯牌抽奖控制</h4>
+                                      <div style={{display: 'flex', flexDirection: 'column', gap: '0.5rem'}}>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!socket) return
+                                            socket.emit('lightboard:show-qr', {}, (response?: { ok?: boolean; error?: string }) => {
+                                              if (response?.error) {
+                                                setToast({ message: response.error, type: 'error' })
+                                              } else {
+                                                setToast({ message: '已切换到扫码加入模式', type: 'success' })
+                                              }
+                                            })
+                                          }}
+                                          disabled={!connected}
+                                          style={{padding: '0.5rem', fontSize: '0.875rem'}}
+                                        >
+                                          📱 扫码加入
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!socket) return
+                                            socket.emit('lightboard:manual-start', {}, (response?: { ok?: boolean; error?: string }) => {
+                                              if (response?.error) {
+                                                setToast({ message: response.error, type: 'error' })
+                                              } else {
+                                                setToast({ message: '已开始抽奖', type: 'success' })
+                                              }
+                                            })
+                                          }}
+                                          disabled={!connected}
+                                          style={{padding: '0.5rem', fontSize: '0.875rem', backgroundColor: '#10b981', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer'}}
+                                        >
+                                          ✨ 手动开始抽奖
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!socket) return
+                                            socket.emit('lightboard:manual-stop', {}, (response?: { ok?: boolean; error?: string }) => {
+                                              if (response?.error) {
+                                                setToast({ message: response.error, type: 'error' })
+                                              } else {
+                                                setToast({ message: '已停止抽奖并选出获奖人', type: 'success' })
+                                              }
+                                            })
+                                          }}
+                                          disabled={!connected}
+                                          style={{padding: '0.5rem', fontSize: '0.875rem', backgroundColor: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer'}}
+                                        >
+                                          🛑 手动停止抽奖
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (!socket) return
+                                            const seconds = prompt('请输入倒计时秒数（默认使用配置的秒数）：')
+                                            const countdownSeconds = seconds ? parseInt(seconds) : undefined
+                                            socket.emit('lightboard:countdown-start', { countdownSeconds }, (response?: { ok?: boolean; error?: string }) => {
+                                              if (response?.error) {
+                                                setToast({ message: response.error, type: 'error' })
+                                              } else {
+                                                setToast({ message: '已开始倒计时抽奖', type: 'success' })
+                                              }
+                                            })
+                                          }}
+                                          disabled={!connected}
+                                          style={{padding: '0.5rem', fontSize: '0.875rem', backgroundColor: '#f59e0b', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer'}}
+                                        >
+                                          ⏰ 倒计时抽奖
+                                        </button>
+                                      </div>
+                                      <p style={{marginTop: '0.75rem', fontSize: '0.75rem', color: '#6b7280'}}>
+                                        提示：点击"扫码加入"显示大二维码，让宾客加入后，可选择"手动开始"或"倒计时"开始抽奖
+                                      </p>
+                                    </div>
+                                  ) : null}
+
+                                  {module.type === 'prize-grid' && isModuleActive ? (
+                                    <div style={{marginTop: '1rem'}}>
+                                      <div className="prize-board">
+                                        <div className="prize-board-header">
+                                          <span>
+                                            未开礼盒：
+                                            {prizeBoardSlots.length ? `${prizeCoveredCount}/${prizeBoardSlots.length}` : '—'}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            disabled={!connected || prizeBoardSlots.length === 0}
+                                            onClick={handleResetPrizeBoard}
+                                          >
+                                            全部盖上
+                                          </button>
+                                        </div>
+                                        {prizeBoardSlots.length ? (
+                                          <div className="prize-board-grid">
+                                            {prizeBoardSlots.map((slot: any) => {
+                                              const isRevealed = slot.revealed
+                                              const isAvailable = prizeSelectableSet.has(slot.id)
+                                              return (
+                                                <button
+                                                  key={slot.id}
+                                                  type="button"
+                                                  className="prize-board-cell"
+                                                  data-revealed={isRevealed ? 'true' : undefined}
+                                                  data-available={isAvailable ? 'true' : undefined}
+                                                  disabled={!connected || (!isRevealed && !isAvailable)}
+                                                  onClick={() => handleTogglePrizeSlot(slot.id, isRevealed)}
+                                                >
+                                                  <span className="prize-board-number">{slot.position}</span>
+                                                  <strong>{slot.title}</strong>
+                                                  {slot.subtitle ? <em>{slot.subtitle}</em> : null}
+                                                  <span className="prize-board-action">
+                                                    {isRevealed ? '盖上' : isAvailable ? '打开' : '待触发'}
+                                                  </span>
+                                                </button>
+                                              )
+                                            })}
+                                          </div>
+                                        ) : (
+                                          <p className="prize-board-empty">尚未配置九宫格奖品</p>
+                                        )}
+                                        <p className="prize-board-hint">提示：点击格子可手动控制开合，重置后全部恢复遮挡。</p>
+                                      </div>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              )
+                            })}
+                          </div>
+                        ) : null}
                       </div>
                     )
-                  }
-
-                  return (
-                    <div key={flow.id} className="flow-card">
-                      <div className="flow-card-header">
-                        <h3>{flow.name}</h3>
-                        <span>{flow.media.mode === 'video' ? '播放视频' : '展示图片'}</span>
-                      </div>
-                      <ul>
-                        {flow.media.mode === 'image' ? (
-                          <li>图片链接：{flow.media.imageUrl || '未填写'}</li>
-                        ) : (
-                          <li>视频链接：{flow.media.videoUrl || '未填写'}</li>
-                        )}
-                        {flow.media.audioUrl ? <li>背景音乐：{flow.media.audioUrl}</li> : null}
-                        {flow.media.description ? <li>说明：{flow.media.description}</li> : null}
-                      </ul>
-                      <div className="flow-card-actions">
-                        <button
-                          type="button"
-                          className="flow-move"
-                          onClick={() => handleMoveFlow(index, -1)}
-                          disabled={moveUpDisabled}
-                        >
-                          ↑ 上移
-                        </button>
-                        <button
-                          type="button"
-                          className="flow-move"
-                          onClick={() => handleMoveFlow(index, 1)}
-                          disabled={moveDownDisabled}
-                        >
-                          ↓ 下移
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleStartFlow(flow)}
-                          disabled={!connected || hasBlockingFlow || currentStepId === flow.id}
-                        >
-                          开始展示
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })
+                  })}
+                </>
               )}
+            </div>
+
+            {/* 危险操作区域 */}
+            <div style={{
+              marginTop: '3rem',
+              padding: '1.5rem',
+              border: '2px solid #ef4444',
+              borderRadius: '8px',
+              backgroundColor: '#fef2f2'
+            }}>
+              <h3 style={{ color: '#dc2626', marginBottom: '0.5rem', fontSize: '1rem' }}>
+                ⚠️ 危险操作
+              </h3>
+              <p style={{ fontSize: '0.875rem', color: '#991b1b', marginBottom: '1rem' }}>
+                清空所有 Sessions、游戏进度和抽奖记录。此操作不可恢复！
+              </p>
+              <button
+                type="button"
+                onClick={handleClearAllData}
+                style={{
+                  padding: '0.5rem 1rem',
+                  backgroundColor: '#dc2626',
+                  color: 'white',
+                  border: 'none',
+                  borderRadius: '4px',
+                  cursor: 'pointer',
+                  fontSize: '0.875rem',
+                  fontWeight: 'bold'
+                }}
+                onMouseEnter={(e) => e.currentTarget.style.backgroundColor = '#b91c1c'}
+                onMouseLeave={(e) => e.currentTarget.style.backgroundColor = '#dc2626'}
+              >
+                清空全部数据
+              </button>
             </div>
           </div>
         </section>
         <ParticipantsPanel state={state} participants={onlineParticipants} />
       </main>
       {toast ? <div className={`admin-toast ${toast.type ?? 'info'}`}>{toast.message}</div> : null}
+      {isSessionFormOpen && eventId ? (
+        <SessionForm
+          eventId={eventId}
+          session={editingSession}
+          onSave={handleSaveSession}
+          onCancel={() => {
+            setSessionFormOpen(false)
+            setEditingSession(undefined)
+          }}
+        />
+      ) : null}
     </div>
   )
 }

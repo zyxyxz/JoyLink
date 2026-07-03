@@ -56,7 +56,16 @@ export function useEventSocket({
     }
     const instance = io(SOCKET_ENDPOINT ?? '', {
       autoConnect: false,
-      transports: ['polling', 'websocket'],
+      // 由于 CDN 暂不支持 WebSocket，仅使用长轮询
+      transports: ['polling'],
+      // 增加超时和重试配置
+      timeout: 30000,
+      // 自动重连配置（应对CDN 900秒超时）
+      reconnection: true, // 启用自动重连
+      reconnectionAttempts: Infinity, // 无限次重试
+      reconnectionDelay: 1000, // 首次重连延迟1秒
+      reconnectionDelayMax: 5000, // 最大延迟5秒
+      randomizationFactor: 0.5, // 随机化因子，避免同时重连
       query: {
         eventId,
         role
@@ -92,9 +101,23 @@ export function useEventSocket({
       setState(nextState)
     }
 
+    function handleReconnecting(attemptNumber: number) {
+      console.log('[Socket.IO] Reconnecting...', attemptNumber)
+      setConnecting(true)
+      setError(undefined)
+    }
+
+    function handleReconnectFailed() {
+      console.error('[Socket.IO] Reconnection failed')
+      setError('重连失败，请刷新页面')
+      setConnecting(false)
+    }
+
     socket.on('connect', handleConnect)
     socket.on('disconnect', handleDisconnect)
     socket.on('connect_error', handleError)
+    socket.on('reconnect_attempt', handleReconnecting)
+    socket.on('reconnect_failed', handleReconnectFailed)
     socket.on('event:state', handleState)
 
     if (autoConnect) {
@@ -106,6 +129,8 @@ export function useEventSocket({
       socket.off('connect', handleConnect)
       socket.off('disconnect', handleDisconnect)
       socket.off('connect_error', handleError)
+      socket.off('reconnect_attempt', handleReconnecting)
+      socket.off('reconnect_failed', handleReconnectFailed)
       socket.off('event:state', handleState)
       socket.disconnect()
       setSocketInstance(null)
